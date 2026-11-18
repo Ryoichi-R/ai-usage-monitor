@@ -44,6 +44,7 @@ public static class HookNormalizer
         if (kind is null) return null;
         string[]? questions = null;
         bool ordinaryPrompt = false;
+        bool modelRequest = provider == WorkProvider.CodexDesktop && hook == "PreModelRequest";
         if (provider == WorkProvider.CodexDesktop)
         {
             string tool = Text(input, "tool_name");
@@ -60,7 +61,9 @@ public static class HookNormalizer
                 else if (input.TryGetProperty("tool_response", out var response) && response.ValueKind == JsonValueKind.Object &&
                     response.TryGetProperty("accepted", out var accepted) && accepted.ValueKind == JsonValueKind.False)
                     kind = WorkEventKind.QuestionAnswered;
-                else return null; // An asynchronous tool result is not the user's answer.
+                // An asynchronous tool result is not the user's answer. Codex runs PostToolUse only for a call that
+                // succeeded, so it only proves the card was shown.
+                else kind = WorkEventKind.QuestionShown;
             }
             else if (hook == "UserPromptSubmit")
             {
@@ -75,7 +78,7 @@ public static class HookNormalizer
             ? hook == "PreToolUse" ? true : hook is "PostToolUse" or "PostToolUseFailure" ? false : null
             : null;
         return new(1, Guid.NewGuid().ToString("N"), provider, Digest(session), turn.Length > 0 ? Digest(turn) : "",
-            kind.Value, at.ToUniversalTime(), true, at.UtcTicks, kind == WorkEventKind.Completed, questions, inputPending, ordinaryPrompt);
+            kind.Value, at.ToUniversalTime(), true, at.UtcTicks, kind == WorkEventKind.Completed, questions, inputPending, ordinaryPrompt, modelRequest);
     }
 
     private static string QuestionId(string call, int index) => Digest(call + ":" + index.ToString(System.Globalization.CultureInfo.InvariantCulture));

@@ -38,8 +38,14 @@ public sealed class WorkQuestionTests
         var opened = Hook("PreToolUse", 0, tool)!;
         Assert.Equal(WorkEventKind.QuestionOpened, opened.Kind);
         Assert.Single(opened.QuestionIds!);
-        Assert.Null(Hook("PostToolUse", 1, tool));
-        string serialized = JsonSerializer.Serialize(opened);
+        var shown = Hook("PostToolUse", 1, tool)!;
+        Assert.Equal(WorkEventKind.QuestionShown, shown.Kind);
+        Assert.Equal(opened.QuestionIds, shown.QuestionIds);
+        var model = new WorkStatusModel();
+        model.Apply(opened);
+        model.Apply(shown);
+        Assert.False(Assert.Single(model.PendingQuestions).Unconfirmed);
+        string serialized = JsonSerializer.Serialize(opened) + JsonSerializer.Serialize(shown);
         Assert.DoesNotContain("PRIVATE_", serialized);
         Assert.DoesNotContain("call-test", serialized);
         Assert.DoesNotContain("request_user_input", serialized);
@@ -51,7 +57,9 @@ public sealed class WorkQuestionTests
         var model = new WorkStatusModel();
         model.Apply(Hook("UserPromptSubmit", 0)!);
         model.Apply(Hook("PreToolUse", 1)!);
+        model.Apply(Hook("PostToolUse", 2)!);
         model.Apply(Hook("PreToolUse", 2, tool: "exec_command")!);
+        model.Apply(Hook("PreModelRequest", 3)!);
         model.Apply(Hook("Stop", 4)!);
         Assert.Equal(1, model.Summarize(WorkProvider.CodexDesktop, Now.AddHours(1), true).Waiting);
         Assert.Equal(0, model.Summarize(WorkProvider.CodexDesktop, Now.AddSeconds(4), true).Running);
@@ -198,5 +206,120 @@ public sealed class WorkQuestionTests
         Assert.Empty(model.AnsweredQuestionIds);
         Assert.False(WorkStatusModel.Valid(Hook("PreToolUse", 0)! with { QuestionIds = ["invalid"] }));
         Assert.False(WorkStatusModel.Valid(Hook("PreToolUse", 0)! with { Provider = WorkProvider.ClaudeCode }));
+    }
+
+    [Fact]
+    public void CardWhoseCallFailedIsRetiredAtTheNextModelRequest()
+    {
+        // Codex rejected the first card's arguments, so it was never shown and PostToolUse never ran.
+        var model = new WorkStatusModel();
+        model.Apply(Hook("UserPromptSubmit", 0, prompt: "PRIVATE_PROMPT")!);
+        model.Apply(Hook("PreToolUse", 1, call: "failed")!);
+        model.Apply(Hook("PreModelRequest", 2)!);
+        model.Apply(Hook("PreToolUse", 3)!);
+        model.Apply(Hook("PostToolUse", 4)!);
+        model.Apply(Hook("PreModelRequest", 5)!);
+        Assert.True(model.QuestionResultsObserved);
+        Assert.Equal(Assert.Single(Hook("PreToolUse", 3)!.QuestionIds!), Assert.Single(model.PendingQuestions).Id);
+        model.Apply(Hook("UserPromptSubmit", 6, prompt: Reply())!);
+        Assert.Empty(model.PendingQuestions);
+        WorkStatusSummary summary = model.Summarize(WorkProvider.CodexDesktop, Now.AddSeconds(6), true);
+        Assert.Equal(1, summary.Running);
+        Assert.Equal(0, summary.QuestionWaiting);
+    }
+
+    [Theory]
+    [InlineData("PreModelRequest")]
+    [InlineData("Stop")]
+    public void UnconfirmedCardsCloseAtModelRequestOrStopOnlyAfterResultsWereObserved(string boundary)
+    {
+        var model = new WorkStatusModel();
+        model.Apply(Hook("PreToolUse", 0, call: "shown")!);
+        model.Apply(Hook("PostToolUse", 1, call: "shown")!);
+        model.Apply(Hook("PreToolUse", 2, call: "failed")!);
+        model.Apply(Hook("PreToolUse", 3, call: "failed-blocking", tool: "request_user_input")!);
+        model.Apply(Hook(boundary, 4)!);
+        WorkQuestion remaining = Assert.Single(model.PendingQuestions);
+        Assert.Equal(Assert.Single(Hook("PreToolUse", 0, call: "shown")!.QuestionIds!), remaining.Id);
+        Assert.Equal(1, model.Summarize(WorkProvider.CodexDesktop, Now.AddSeconds(4), true).QuestionWaiting);
+    }
+
+    [Fact]
+    public void WithoutAnyObservedResultUnconfirmedCardsAreKept()
+    {
+        // Fail safe for a Codex release that does not run PostToolUse for asynchronous cards.
+        var model = new WorkStatusModel();
+        model.Apply(Hook("PreToolUse", 0)!);
+        model.Apply(Hook("PreModelRequest", 1)!);
+        model.Apply(Hook("Stop", 2)!);
+        Assert.False(model.QuestionResultsObserved);
+        Assert.True(Assert.Single(model.PendingQuestions).Unconfirmed);
+        Assert.Equal(1, model.Summarize(WorkProvider.CodexDesktop, Now.AddHours(1), true).QuestionWaiting);
+    }
+
+    [Fact]
+    public void BoundaryClosesOnlyEarlierUnconfirmedCardsInTheSameChat()
+    {
+        var model = new WorkStatusModel();
+        model.Apply(Hook("PreToolUse", 0, call: "observed")!);
+        model.Apply(Hook("PostToolUse", 1, call: "observed")!);
+        model.Apply(Hook("UserPromptSubmit", 2, prompt: Reply("observed"))!);
+        model.Apply(Hook("PreToolUse", 3, call: "other-chat")! with { SessionId = "other" });
+        model.Apply(Hook("PreToolUse", 5, call: "later")!);
+        // A delayed boundary from before the card opened must not close it.
+        model.Apply(Hook("PreModelRequest", 4)!);
+        Assert.Equal(2, model.PendingQuestions.Count);
+        model.Apply(Hook("Stop", 6)!);
+        Assert.Equal("other", Assert.Single(model.PendingQuestions).SessionId);
+    }
+
+    [Fact]
+    public void QuestionsSavedByOlderReleasesAreNotTreatedAsUnconfirmed()
+    {
+        var model = JsonSerializer.Deserialize<WorkStatusModel>("""
+            {"Version":1,"Sessions":[],"Notices":[],"ProcessedIds":[],"AcknowledgedIds":[],"Imports":[],
+             "PendingQuestions":[{"SessionId":"S","Id":"0D34DAF44375E403FA937755","OpenedAt":"2026-11-04T00:00:00+00:00"}],
+             "AnsweredQuestionIds":[]}
+            """, WorkStatusStore.JsonOptions)!;
+        Assert.False(model.QuestionResultsObserved);
+        model.Apply(Hook("PreToolUse", 1, call: "observed")! with { SessionId = "S" });
+        model.Apply(Hook("PostToolUse", 2, call: "observed")! with { SessionId = "S" });
+        model.Apply(Hook("PreModelRequest", 3)! with { SessionId = "S" });
+        Assert.Equal(2, model.PendingQuestions.Count);
+    }
+
+    [Fact]
+    public void ConfirmationStateSurvivesSaveAndRestartWithoutPrivateData()
+    {
+        string parent = Environment.GetEnvironmentVariable("AI_USAGE_MONITOR_TEST_ARTIFACTS_ROOT") ?? AppContext.BaseDirectory;
+        string root = Path.Combine(parent, "question-tests", Guid.NewGuid().ToString("N"));
+        var collector = new WorkStatusCollector(new(root));
+        WorkStatusCollector.WriteEvent(root, Hook("PreToolUse", 0, call: "shown")!);
+        WorkStatusCollector.WriteEvent(root, Hook("PostToolUse", 1, call: "shown")!);
+        WorkStatusCollector.WriteEvent(root, Hook("PreToolUse", 2, call: "failed")!);
+        collector.Poll(Now.AddSeconds(2));
+        string state = File.ReadAllText(Path.Combine(root, "state.json"));
+        Assert.DoesNotContain("PRIVATE_", state);
+        Assert.DoesNotContain("call-test", state);
+        Assert.DoesNotContain("request_user_input", state);
+        var restarted = new WorkStatusCollector(new(root));
+        Assert.True(restarted.Current.Model.QuestionResultsObserved);
+        WorkStatusCollector.WriteEvent(root, Hook("PreModelRequest", 3)!);
+        WorkQuestion remaining = Assert.Single(restarted.Poll(Now.AddSeconds(3)).Model.PendingQuestions);
+        Assert.False(remaining.Unconfirmed);
+    }
+
+    [Fact]
+    public void ModelRequestMarkerAndShownCardsAreValidatedStrictly()
+    {
+        WorkStatusEvent request = Hook("PreModelRequest", 0)!;
+        Assert.True(request.ModelRequest);
+        Assert.Equal(WorkEventKind.Started, request.Kind);
+        Assert.False(Hook("UserPromptSubmit", 0, prompt: "PRIVATE_PROMPT")!.ModelRequest);
+        Assert.False(WorkStatusModel.Valid(Hook("Stop", 0)! with { ModelRequest = true }));
+        Assert.False(WorkStatusModel.Valid(request with { OrdinaryPrompt = true }));
+        Assert.False(WorkStatusModel.Valid(Hook("PostToolUse", 0)! with { QuestionIds = null }));
+        Assert.False(WorkStatusModel.Valid(Hook("PostToolUse", 0)! with { Provider = WorkProvider.ClaudeCode }));
+        Assert.DoesNotContain("ModelRequest", JsonSerializer.Serialize(Hook("Stop", 0)!, WorkStatusStore.JsonOptions));
     }
 }

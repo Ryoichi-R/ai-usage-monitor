@@ -3,7 +3,7 @@ using System.Text.Json.Serialization;
 namespace AiUsageMonitor.Core.WorkStatus;
 
 public enum WorkProvider { CodexDesktop = 0, ClaudeCode = 3 }
-public enum WorkEventKind { Connected, Started, Activity, Waiting, StopCandidate, Completed, Interrupted, Failed, Ended, QuestionOpened, QuestionAnswered }
+public enum WorkEventKind { Connected, Started, Activity, Waiting, StopCandidate, Completed, Interrupted, Failed, Ended, QuestionOpened, QuestionAnswered, QuestionShown }
 public enum WorkSessionState { Unknown, Idle, Running, Waiting, StopCandidate, Completed, Interrupted, Failed }
 
 public sealed record WorkStatusEvent([property: JsonRequired] int Protocol, [property: JsonRequired] string Id,
@@ -12,9 +12,12 @@ public sealed record WorkStatusEvent([property: JsonRequired] int Protocol, [pro
     [property: JsonRequired] DateTimeOffset At, [property: JsonRequired] bool DesktopVerified,
     long Order = 0, bool CompletionRetractable = false, string[]? QuestionIds = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool? InputPending = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool OrdinaryPrompt = false);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool OrdinaryPrompt = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool ModelRequest = false);
+// Unconfirmed: the card's tool call has not reported a result yet. A call that failed before showing the card never does.
 public sealed record WorkQuestion(string SessionId, string Id,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] DateTimeOffset? OpenedAt = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] DateTimeOffset? OpenedAt = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool Unconfirmed = false);
 public sealed record WorkSession(WorkProvider Provider, string SessionId, string TurnId,
     WorkSessionState State, DateTimeOffset At, long Order, bool CompletionRetractable = false,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool InputPending = false,
@@ -47,6 +50,8 @@ public sealed class WorkStatusModel : IWorkStatusView
     [JsonRequired] public HashSet<string> Imports { get; set; } = [];
     public List<WorkQuestion> PendingQuestions { get; set; } = [];
     public HashSet<string> AnsweredQuestionIds { get; set; } = [];
+    // Set once Codex has reported a shown asynchronous card. Without that evidence, unconfirmed cards are never retired.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] public bool QuestionResultsObserved { get; set; }
 
     IReadOnlyList<WorkSession> IWorkStatusView.Sessions => Sessions.AsReadOnly();
 
@@ -57,10 +62,13 @@ public sealed class WorkStatusModel : IWorkStatusView
         (value.InputPending is null || value.Provider == WorkProvider.ClaudeCode &&
             (value.InputPending.Value ? value.Kind == WorkEventKind.Waiting : value.Kind == WorkEventKind.Activity)) &&
         (!value.OrdinaryPrompt || value is { Provider: WorkProvider.CodexDesktop, Kind: WorkEventKind.Started, QuestionIds: null }) &&
+        (!value.ModelRequest || value is { Provider: WorkProvider.CodexDesktop, Kind: WorkEventKind.Started, QuestionIds: null, OrdinaryPrompt: false }) &&
         (value.QuestionIds is null || value.Provider == WorkProvider.CodexDesktop &&
-            value.Kind is WorkEventKind.Started or WorkEventKind.QuestionOpened or WorkEventKind.QuestionAnswered && value.QuestionIds.Length <= 16 &&
+            value.Kind is WorkEventKind.Started or WorkEventKind.QuestionOpened or WorkEventKind.QuestionAnswered or WorkEventKind.QuestionShown &&
+            value.QuestionIds.Length <= 16 &&
             value.QuestionIds.All(id => id is { Length: 24 } && id.All(char.IsAsciiHexDigit))) &&
-        (value.Kind is not (WorkEventKind.QuestionOpened or WorkEventKind.QuestionAnswered) || value.QuestionIds is { Length: > 0 });
+        (value.Kind is not (WorkEventKind.QuestionOpened or WorkEventKind.QuestionAnswered or WorkEventKind.QuestionShown) ||
+            value.QuestionIds is { Length: > 0 });
 
     public bool Apply(WorkStatusEvent value)
     {
@@ -74,16 +82,27 @@ public sealed class WorkStatusModel : IWorkStatusView
             lastOrdinaryPromptAt = value.At;
             RetireQuestions(value.SessionId, value.At);
         }
+        // Codex reports every shown card before it requests the model again or stops. A card still unconfirmed
+        // at that boundary came from a call that failed before showing it (for example, invalid arguments).
+        if (QuestionResultsObserved && value.Provider == WorkProvider.CodexDesktop &&
+            (value.ModelRequest || value.Kind is WorkEventKind.StopCandidate or WorkEventKind.Completed))
+            RetireQuestions(value.SessionId, value.At, unconfirmedOnly: true);
         if (value.QuestionIds is not null)
         {
             foreach (string id in value.QuestionIds)
             {
                 string key = value.SessionId + ":" + id;
+                int pending = PendingQuestions.FindIndex(q => q.SessionId == value.SessionId && q.Id == id);
                 if (value.Kind == WorkEventKind.QuestionOpened)
                 {
                     if (value.At < lastOrdinaryPromptAt) AnsweredQuestionIds.Add(key);
-                    else if (!AnsweredQuestionIds.Contains(key) && !PendingQuestions.Any(q => q.SessionId == value.SessionId && q.Id == id))
-                        PendingQuestions.Add(new(value.SessionId, id, value.At));
+                    else if (!AnsweredQuestionIds.Contains(key) && pending < 0)
+                        PendingQuestions.Add(new(value.SessionId, id, value.At, Unconfirmed: true));
+                }
+                else if (value.Kind == WorkEventKind.QuestionShown)
+                {
+                    QuestionResultsObserved = true;
+                    if (pending >= 0) PendingQuestions[pending] = PendingQuestions[pending] with { Unconfirmed = false };
                 }
                 else
                 {
@@ -92,7 +111,7 @@ public sealed class WorkStatusModel : IWorkStatusView
                 }
             }
         }
-        if (value.Kind is WorkEventKind.QuestionOpened or WorkEventKind.QuestionAnswered)
+        if (value.Kind is WorkEventKind.QuestionOpened or WorkEventKind.QuestionAnswered or WorkEventKind.QuestionShown)
         {
             if (previous is null && value.Kind == WorkEventKind.QuestionOpened)
                 Sessions.Add(new(value.Provider, value.SessionId, value.TurnId, WorkSessionState.Running, value.At, value.Order));
@@ -154,11 +173,12 @@ public sealed class WorkStatusModel : IWorkStatusView
         return true;
     }
 
-    private void RetireQuestions(string sessionId, DateTimeOffset? before = null)
+    private void RetireQuestions(string sessionId, DateTimeOffset? before = null, bool unconfirmedOnly = false)
     {
         PendingQuestions.RemoveAll(question =>
         {
-            if (question.SessionId != sessionId || (before is not null && question.OpenedAt >= before)) return false;
+            if (question.SessionId != sessionId || (before is not null && question.OpenedAt >= before) ||
+                unconfirmedOnly && (!question.Unconfirmed || question.OpenedAt is null)) return false;
             AnsweredQuestionIds.Add(sessionId + ":" + question.Id);
             return true;
         });
