@@ -30,6 +30,68 @@ public sealed class WorkQuestionTests
             new { questionItemId = JsonSerializer.Serialize(new object[] { "request_user_input_async", call, index }),
                 question = "PRIVATE_QUESTION", answer = "PRIVATE_ANSWER" } }) + "\n</send_user_message_question_reply>";
 
+    [Fact]
+    public void EarlyShownSurvivesRestartUntilEachAnswer()
+    {
+        string root = Directory.CreateDirectory(Path.Combine(Environment.GetEnvironmentVariable("AI_USAGE_MONITOR_TEST_ARTIFACTS_ROOT") ?? AppContext.BaseDirectory, "early-shown-" + Guid.NewGuid().ToString("N"))).FullName;
+        try
+        {
+            var store = new WorkStatusStore(root);
+            var model = new WorkStatusModel();
+            model.Apply(Hook("PostToolUse", 2, count: 2)!);
+            store.Save(model);
+            model = store.Load();
+            Assert.Empty(model.PendingQuestions);
+            model.Apply(Hook("PreToolUse", 1, count: 2)!);
+            model.Apply(Hook("PreModelRequest", 3)!);
+            model.Apply(Hook("Stop", 4)!);
+            Assert.Equal(2, model.PendingQuestions.Count);
+            Assert.All(model.PendingQuestions, q => Assert.False(q.Unconfirmed));
+            model.Apply(Hook("UserPromptSubmit", 5, prompt: Reply())!);
+            Assert.Single(model.PendingQuestions);
+            model.Apply(Hook("UserPromptSubmit", 6, prompt: Reply(index: 1))!);
+            Assert.Empty(model.PendingQuestions);
+            Assert.Empty(model.EarlyConfirmations);
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [Fact]
+    public void EarlyShownIsBoundedAndExpiresDuringIdlePoll()
+    {
+        var model = new WorkStatusModel();
+        for (int i = 0; i <= WorkStatusModel.MaxEarlyConfirmations; i++)
+            model.Apply(Hook("PostToolUse", i, call: $"call-{i}")!);
+        Assert.Equal(WorkStatusModel.MaxEarlyConfirmations, model.EarlyConfirmations.Count);
+        Assert.DoesNotContain(model.EarlyConfirmations, q => q.At == Now);
+        string root = Directory.CreateDirectory(Path.Combine(Environment.GetEnvironmentVariable("AI_USAGE_MONITOR_TEST_ARTIFACTS_ROOT") ?? AppContext.BaseDirectory, "early-expiry-" + Guid.NewGuid().ToString("N"))).FullName;
+        try
+        {
+            var store = new WorkStatusStore(root);
+            store.Save(model);
+            new WorkStatusCollector(store).Poll(Now.AddDays(2));
+            Assert.Empty(store.Load().EarlyConfirmations);
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [Fact]
+    public void EarlyConfirmationIsOptionalInVersionOneAndInvalidIdsAreRejected()
+    {
+        string root = Directory.CreateDirectory(Path.Combine(Environment.GetEnvironmentVariable("AI_USAGE_MONITOR_TEST_ARTIFACTS_ROOT") ?? AppContext.BaseDirectory, "early-schema-" + Guid.NewGuid().ToString("N"))).FullName;
+        try
+        {
+            var store = new WorkStatusStore(root);
+            string path = Path.Combine(root, "state.json");
+            File.WriteAllText(path, """{"Version":1,"Sessions":[],"Notices":[],"ProcessedIds":[],"AcknowledgedIds":[],"Imports":[]}""");
+            var model = store.Load();
+            Assert.Empty(model.EarlyConfirmations);
+            model.EarlyConfirmations.Add(new("s", "invalid", Now));
+            Assert.Throws<IOException>(() => store.Save(model));
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
     [Theory]
     [InlineData("request_user_input_async")]
     [InlineData("functions.request_user_input_async")]

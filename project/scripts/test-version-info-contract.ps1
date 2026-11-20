@@ -10,6 +10,9 @@ $fixture = if ($FixtureRoot) { [IO.Path]::GetFullPath($FixtureRoot) } else {
 if ($fixture -eq $root -or $fixture.StartsWith($root + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
     throw 'VERSION_FIXTURE_MUST_BE_OUTSIDE_PROJECT'
 }
+# All Git mutations below are confined to new, synthetic test repositories.
+$container = Join-Path $fixture ('git-fixture-' + [Guid]::NewGuid().ToString('N'))
+$fixture = Join-Path $container 'export'
 $project = Join-Path $fixture 'project'
 $tools = Join-Path $fixture 'tools'
 New-Item -ItemType Directory -Path $project, $tools -Force | Out-Null
@@ -54,7 +57,16 @@ function Invoke-Snapshot {
 
 try {
     # The fixture can live under another clone. Do not inherit that clone's Git identity.
-    $env:GIT_CEILING_DIRECTORIES = Split-Path -Parent $fixture
+    $env:GIT_CEILING_DIRECTORIES = $null
+    function Invoke-FixtureGit([string]$Directory, [string[]]$Arguments) {
+        $result = & git -C $Directory @Arguments
+        if ($LASTEXITCODE -ne 0) { throw "FIXTURE_GIT_FAILED: $($Arguments[0])" }
+        return $result
+    }
+    Invoke-FixtureGit $container @('init', '-q')
+    'fixture' | Set-Content -LiteralPath (Join-Path $container 'marker')
+    Invoke-FixtureGit $container @('add', 'marker')
+    Invoke-FixtureGit $container @('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgSign=false', 'commit', '-qm', 'fixture')
     # A source export without a repository must build successfully and report unknown.
     $export = Invoke-Snapshot 'osx-arm64'
     Assert-VersionContract ($export.SourceIdentifier -ceq '不明' -and $null -eq $export.HasUncommittedChanges) 'Source export must report unknown.'
@@ -65,7 +77,40 @@ try {
     $rebuilt = Invoke-Snapshot 'osx-arm64'
     Assert-VersionContract ($rebuilt.Version -ceq $export.Version -and $rebuilt.BuildTimeUtc -gt $export.BuildTimeUtc) 'Rebuild must update only the build timestamp.'
     $count++
-    # Fake Git exercises status outcomes without creating commits or touching the real repository.
+    # A real clone, a linked worktree and a symbolic alias must retain their own HEAD.
+    Invoke-FixtureGit $fixture @('init', '-q')
+    "project/obj/`nproject/bin/`ntools/" | Set-Content -LiteralPath (Join-Path $fixture '.gitignore')
+    Invoke-FixtureGit $fixture @('add', '.gitignore', 'project')
+    Invoke-FixtureGit $fixture @('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgSign=false', 'commit', '-qm', 'product fixture')
+    $sha = Invoke-FixtureGit $fixture @('rev-parse', 'HEAD')
+    $worktree = Join-Path $container 'linked'
+    Invoke-FixtureGit $fixture @('worktree', 'add', '-q', '--detach', $worktree, 'HEAD')
+    $roots = @($fixture, $worktree)
+    if ($IsMacOS) {
+        $aliasPath = Join-Path $container 'symbolic'
+        New-Item -ItemType SymbolicLink -Path $aliasPath -Target $fixture | Out-Null
+        $roots += $aliasPath
+    }
+    foreach ($sourceRoot in $roots) {
+        $project = Join-Path $sourceRoot 'project'
+        $csproj = Join-Path $project 'AiUsageMonitor.Core.csproj'
+        $actual = Invoke-Snapshot 'osx-arm64'
+        Assert-VersionContract ($actual.SourceIdentifier -ceq $sha -and $actual.HasUncommittedChanges -eq $false) 'Clean clone identity mismatch.'
+        $count++
+    }
+    $project = Join-Path $fixture 'project'
+    $csproj = Join-Path $project 'AiUsageMonitor.Core.csproj'
+    # Exercise the SDK's real publish path on a portable assembly (no runtime packs required).
+    $publishOutput = Join-Path $container 'published'
+    & $dotnet build $csproj -c Release --nologo -p:NuGetAudit=false | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw 'FIXTURE_BUILD_FAILED' }
+    $buildJson = Join-Path $project 'bin/Release/net10.0/build-info.json'
+    $beforePublish = (Get-FileHash -LiteralPath $buildJson).Hash
+    & $dotnet publish $csproj -c Release --no-build --no-restore -o $publishOutput --nologo | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw 'FIXTURE_PUBLISH_FAILED' }
+    Assert-VersionContract ((Get-FileHash (Join-Path $publishOutput 'build-info.json')).Hash -ceq $beforePublish) 'SDK publish --no-build must preserve the built snapshot.'
+    $count++
+    # Fake Git exercises independent discovery, source and status outcomes.
     foreach ($state in @('Clean', 'Dirty', 'Unavailable', 'UnknownSource', 'UnknownStatus')) {
         $sourceExit = if ($state -in @('Unavailable', 'UnknownSource')) { 127 } else { 0 }
         $statusExit = if ($state -in @('Unavailable', 'UnknownStatus')) { 127 } else { 0 }
@@ -74,6 +119,7 @@ try {
         $body = if ($IsWindows) {
 @'
 @echo off
+if "%~4"=="--show-prefix" exit /b 0
 if "%~3"=="rev-parse" (
   echo 123456789abcdef0123456789abcdef012345678
   exit /b __SOURCE_EXIT__
@@ -87,6 +133,7 @@ exit /b 1
         } else {
 @'
 #!/bin/sh
+if [ "$4" = "--show-prefix" ]; then exit 0; fi
 if [ "$3" = 'rev-parse' ]; then
   echo 123456789abcdef0123456789abcdef012345678
   exit __SOURCE_EXIT__

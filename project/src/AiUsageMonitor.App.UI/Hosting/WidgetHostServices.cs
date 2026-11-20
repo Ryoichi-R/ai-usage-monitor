@@ -15,6 +15,8 @@ namespace AiUsageMonitor.App.UI.Hosting;
 /// </summary>
 public sealed class WidgetHostServices
 {
+    internal TimeProvider PollTime { get; init; } = TimeProvider.System;
+    internal Func<double> PollRandom { get; init; } = Random.Shared.NextDouble;
     public bool WorkStatusOnly { get; init; }
     public required IAppPathProvider AppPaths { get; init; }
     public Func<IReadOnlyList<WorkSession>, DateTimeOffset, IReadOnlyDictionary<string, DateTimeOffset>>? ReadClaudeBusySince { get; init; }

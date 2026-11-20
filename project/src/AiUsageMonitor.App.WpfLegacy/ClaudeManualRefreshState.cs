@@ -1,60 +1,41 @@
+using AiUsageMonitor.Core.Usage;
+
 namespace AiUsageMonitor.App;
 
+// Host calls run on the UI dispatcher. A manual request may arrive after the semaphore
+// was awarded to a queued poll but before that poll's dispatcher continuation runs.
 internal sealed class ClaudeManualRefreshState
 {
-    private readonly object _sync = new();
-    private RefreshPhase _phase;
-    private Task? _currentClaudeTask;
-    private bool _pending;
-    private bool _draining;
+    private TaskCompletionSource<DateTimeOffset?>? _completion;
+    private bool _codexRequested, _claudeRequested;
+    private bool _codexTaken, _claudeTaken;
+    public bool Manual { get; private set; }
 
-    public void Enter(RefreshPhase phase, Task? currentClaudeTask = null)
+    public void Request(bool codex, bool claude, bool manual)
     {
-        lock (_sync)
-        {
-            _phase = phase;
-            _currentClaudeTask = phase == RefreshPhase.Claude
-                ? currentClaudeTask
-                : null;
-        }
+        _completion ??= new(TaskCreationOptions.RunContinuationsAsynchronously);
+        _codexRequested |= codex;
+        _claudeRequested |= claude;
+        Manual |= manual;
     }
 
-    public ManualRefreshBusyDecision RequestWhileBusy()
+    public Task<DateTimeOffset?> Join(bool codex, bool claude)
     {
-        lock (_sync)
-        {
-            if (_phase == RefreshPhase.Claude && _currentClaudeTask is { } current)
-                return new(current, false);
-            if (_draining)
-                return new(null, false);
-            _pending = true;
-            return new(null, true);
-        }
+        Request(codex, claude, manual: true);
+        return _completion!.Task;
     }
 
-    public bool CompleteOwner()
+    public UsageProvider? TakeNext()
     {
-        lock (_sync)
-        {
-            _phase = RefreshPhase.Idle;
-            _currentClaudeTask = null;
-            bool followUp = _pending;
-            _pending = false;
-            return followUp;
-        }
+        if (_codexRequested && !_codexTaken) { _codexTaken = true; return UsageProvider.Codex; }
+        if (_claudeRequested && !_claudeTaken) { _claudeTaken = true; return UsageProvider.Claude; }
+        return null;
     }
 
-    public void BeginDrain()
+    public void Complete(DateTimeOffset? claudeFinishedAt)
     {
-        lock (_sync) _draining = true;
-    }
-
-    public void EndDrain()
-    {
-        lock (_sync) _draining = false;
+        _completion?.TrySetResult(claudeFinishedAt);
+        _completion = null;
+        _codexRequested = _claudeRequested = _codexTaken = _claudeTaken = Manual = false;
     }
 }
-
-internal readonly record struct ManualRefreshBusyDecision(
-    Task? JoinTask,
-    bool WasCoalesced);

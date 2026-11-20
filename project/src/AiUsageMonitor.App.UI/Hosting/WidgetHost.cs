@@ -25,10 +25,11 @@ public sealed class WidgetHost : IAsyncDisposable
     private readonly WidgetHostServices _services;
     private readonly Action _shutdown;
     private readonly CancellationTokenSource _lifetime = new();
+    private readonly SemaphoreSlim _settingsGate = new(1, 1);
     private readonly SemaphoreSlim _refreshGate = new(1, 1);
     private readonly ClaudeManualRefreshState _manualRefreshState = new();
     private readonly ClaudeUsageRuntime _claudeRuntime;
-    private readonly ClaudePollSchedule _claudeSchedule = new();
+    private readonly ClaudePollSchedule _claudeSchedule;
     private readonly TrayDoubleClickDetector _trayDoubleClick = new(SystemDoubleClickTime);
     private FileSystemSettingsStore? _store;
     private AppSettings _settings = new AppSettings().Normalized();
@@ -63,6 +64,7 @@ public sealed class WidgetHost : IAsyncDisposable
     public WidgetHost(WidgetHostServices services, Action shutdown)
     {
         _services = services ?? throw new ArgumentNullException(nameof(services));
+        _claudeSchedule = new(services.PollTime, services.PollRandom);
         _shutdown = shutdown ?? throw new ArgumentNullException(nameof(shutdown));
         _claudeRuntime = new(services.ClaudeSourceFactory, code => _services.Diagnostic(code, null));
     }
@@ -281,17 +283,9 @@ public sealed class WidgetHost : IAsyncDisposable
         if (_store is null) return;
         AppSettings captured = CaptureCurrentPosition();
         if (captured == _settings) return;
-        _settings = captured;
+        if (!await UpdateSettingsAsync(latest => PlacementSettingsComposer.UseCapturedPosition(latest, captured))) return;
         _window?.ApplySettings(_settings, reposition: false);
         ApplyLayer();
-        try
-        {
-            await _store.SaveAsync(_settings);
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
-            _services.Diagnostic("position-save-failure", exception);
-        }
     }
 
     // nativeの層状態はIWidgetLayerControllerだけが所有する。
@@ -428,18 +422,11 @@ public sealed class WidgetHost : IAsyncDisposable
             UpdateDisplayModeChecks();
             return;
         }
-        AppSettings candidate = (_settings with { DisplayMode = mode }).Normalized();
-        try
-        {
-            await _store.SaveAsync(candidate);
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        if (!await UpdateSettingsAsync(latest => latest with { DisplayMode = mode }))
         {
             UpdateDisplayModeChecks();
-            ShowNotice($"表示モードを保存できませんでした。\n{exception.Message}");
             return;
         }
-        _settings = candidate;
         _window.ApplySettings(_settings, reposition: true);
         ApplyLayer();
         UpdateDisplayModeChecks();
@@ -494,7 +481,7 @@ public sealed class WidgetHost : IAsyncDisposable
         dialog.Closed += (_, _) =>
         {
             _settingsWindow = null;
-            if (_disposed == 0 && dialog.Saved) _ = ApplySavedSettingsAsync(dialog.Result, wasClaudeEnabled, setupOpenedFromDialog);
+            if (_disposed == 0 && dialog.Saved) _ = ObserveSettingsActionAsync(ApplySavedSettingsAsync(dialog.Result, wasClaudeEnabled, setupOpenedFromDialog));
         };
         _settingsWindow = dialog;
         dialog.Show();
@@ -504,30 +491,35 @@ public sealed class WidgetHost : IAsyncDisposable
     internal async Task ApplySavedSettingsAsync(AppSettings result, bool wasClaudeEnabled, bool setupOpenedFromDialog)
     {
         if (_window is null || _store is null || _viewModel is null) return;
-        AppSettings candidate = result.Normalized();
+        AppSettings edited = result;
+        long? revision = null;
+        DateTimeOffset anchor = default;
+        void OnIntervalChanged()
+        {
+            anchor = _claudeSchedule.Now;
+            revision = _claudeSchedule.BeginIntervalChange();
+        }
+        if (!await UpdateSettingsAsync(latest => edited with { ClaudeSetupCompleted = latest.ClaudeSetupCompleted }, OnIntervalChanged)) return;
         try
         {
-            await _store.SaveAsync(candidate);
+            UpdateDisplayModeChecks();
+            // 表示切替をViewModelへ先に反映してからApplySettingsを呼ぶ。
+            // 逆順だと保存前のセクション高で配置され、直後の高さ変化と競合する。
+            _viewModel.ShowCodex = CodexFeaturesEnabled();
+            _viewModel.ShowClaude = _settings.ShowClaudeUsage;
+            UpdateWorkStatus();
+            _window.ApplySettings(_settings, reposition: true);
+            ApplyLayer();
+            await ConfigureCodexAsync();
+            ConfigureClaude();
+            ApplyStartupSetting();
+            anchor = await RefreshAsync(_lifetime.Token, manual: true) ?? anchor;
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        finally
         {
-            ShowNotice($"設定を保存できませんでした。変更は適用されていません。\n{exception.Message}");
-            return;
+            if (revision is { } changed)
+                _claudeSchedule.FinishIntervalChange(changed, _settings.RefreshIntervalSeconds, anchor);
         }
-
-        _settings = candidate;
-        UpdateDisplayModeChecks();
-        // 表示切替をViewModelへ先に反映してからApplySettingsを呼ぶ。
-        // 逆順だと保存前のセクション高で配置され、直後の高さ変化と競合する。
-        _viewModel.ShowCodex = CodexFeaturesEnabled();
-        _viewModel.ShowClaude = _settings.ShowClaudeUsage;
-        UpdateWorkStatus();
-        _window.ApplySettings(_settings, reposition: true);
-        ApplyLayer();
-        await ConfigureCodexAsync();
-        ConfigureClaude();
-        ApplyStartupSetting();
-        await RefreshAsync(_lifetime.Token, manual: true);
         if (!wasClaudeEnabled && _settings.ShowClaudeUsage && !setupOpenedFromDialog) ShowClaudeSetup();
     }
 
@@ -538,7 +530,7 @@ public sealed class WidgetHost : IAsyncDisposable
         welcome.Closed += (_, _) =>
         {
             _welcomeWindow = null;
-            if (_disposed == 0) _ = CompleteWelcomeAsync(welcome.UseClaude);
+            if (_disposed == 0) _ = ObserveSettingsActionAsync(CompleteWelcomeAsync(welcome.UseClaude));
         };
         _welcomeWindow = welcome;
         welcome.Show();
@@ -548,15 +540,14 @@ public sealed class WidgetHost : IAsyncDisposable
     internal async Task CompleteWelcomeAsync(bool useClaude)
     {
         if (_store is null || _viewModel is null) return;
-        _settings = (_settings with { ShowClaudeUsage = useClaude }).Normalized();
-        await _store.SaveAsync(_settings);
+        if (!await UpdateSettingsAsync(latest => latest with { ShowClaudeUsage = useClaude })) return;
         _viewModel.ShowClaude = _settings.ShowClaudeUsage;
         ConfigureClaude();
         _window?.RepositionAfterContentChange();
         if (useClaude) ShowClaudeSetup();
     }
 
-    internal void ShowClaudeSetup() => _ = ShowClaudeSetupAsync();
+    internal void ShowClaudeSetup() => _ = ObserveSettingsActionAsync(ShowClaudeSetupAsync());
 
     private async Task ShowClaudeSetupAsync()
     {
@@ -568,10 +559,11 @@ public sealed class WidgetHost : IAsyncDisposable
         }
         if (!_services.WorkStatusOnly && !_settings.ShowClaudeUsage)
         {
-            _settings = (_settings with { ShowClaudeUsage = true }).Normalized();
-            await _store.SaveAsync(_settings);
+            if (!await UpdateSettingsAsync(latest => latest with { ShowClaudeUsage = true })) return;
+            if (_settingsWindow is { } settingsWindow) settingsWindow.ShowClaudeBox.IsChecked = true;
             _viewModel.ShowClaude = true;
             ConfigureClaude();
+            if (_claudeSetupWindow is { } existing) { existing.Activate(); return; }
         }
 
         var window = new ClaudeSetupWindow(
@@ -592,7 +584,7 @@ public sealed class WidgetHost : IAsyncDisposable
             window.TestConnectionButton.IsEnabled = false;
             window.ActionMessageText.Text = "作業状態の隔離検証中は、利用枠の接続テストを実行しません。";
         }
-        window.SetupSucceeded += () => _ = MarkClaudeSetupCompletedAsync();
+        window.SetupSucceeded += () => _ = ObserveSettingsActionAsync(MarkClaudeSetupCompletedAsync());
         window.Closed += (_, _) => _claudeSetupWindow = null;
         _claudeSetupWindow = window;
         window.Show();
@@ -602,8 +594,14 @@ public sealed class WidgetHost : IAsyncDisposable
     private async Task MarkClaudeSetupCompletedAsync()
     {
         if (_store is null) return;
-        _settings = (_settings with { ClaudeSetupCompleted = true }).Normalized();
-        await _store.SaveAsync(_settings);
+        await UpdateSettingsAsync(latest => latest with { ClaudeSetupCompleted = true });
+    }
+
+    private async Task ObserveSettingsActionAsync(Task action)
+    {
+        try { await action; }
+        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }
+        catch (Exception error) { _services.Diagnostic("settings-action-failure", error); }
     }
 
     private static void ShowNotice(string message)
@@ -628,16 +626,36 @@ public sealed class WidgetHost : IAsyncDisposable
 
     // ---- 取得 ----
 
+    private async Task<bool> UpdateSettingsAsync(Func<AppSettings, AppSettings> update, Action? intervalChanged = null)
+    {
+        await _settingsGate.WaitAsync();
+        try
+        {
+            AppSettings candidate = update(_settings).Normalized();
+            await _store!.SaveAsync(candidate);
+            bool changed = candidate.RefreshIntervalSeconds != _settings.RefreshIntervalSeconds;
+            _settings = candidate;
+            if (changed) intervalChanged?.Invoke();
+            return true;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            _services.Diagnostic("settings-save-failure", error);
+            ShowNotice($"設定を保存できませんでした。\n{error.Message}");
+            return false;
+        }
+        finally { _settingsGate.Release(); }
+    }
+
     private async Task PollClaudeAsync(CancellationToken cancellationToken)
     {
         while (!cancellationToken.IsCancellationRequested)
         {
-            double jitter = 0.9 + (Random.Shared.NextDouble() * 0.2);
-            TimeSpan delay = TimeSpan.FromSeconds(_settings.RefreshIntervalSeconds * jitter);
-            bool resume = await _claudeSchedule.WaitAsync(DateTimeOffset.UtcNow + delay, () => _claudeRuntime.NextAttemptAt, cancellationToken);
+            var poll = await _claudeSchedule.WaitForPollAsync(_settings.RefreshIntervalSeconds,
+                () => _claudeRuntime.NextAttemptAt, cancellationToken);
             try
             {
-                await RefreshAsync(cancellationToken, refreshCodex: false, resume: resume, waitForOwner: true);
+                await RefreshAsync(cancellationToken, refreshCodex: false, poll: poll);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { return; }
             catch (Exception exception)
@@ -645,97 +663,92 @@ public sealed class WidgetHost : IAsyncDisposable
                 // RefreshAsync内部で拾いきれない想定外の失敗でも、このループ自体は継続する。
                 _services.Diagnostic("claude-poll-failure", exception);
             }
+            _claudeSchedule.PollCompleted(poll.Revision, _settings.RefreshIntervalSeconds);
         }
     }
 
-    private async Task RefreshAsync(CancellationToken cancellationToken, bool manual = false, bool refreshCodex = true, bool resume = false, bool waitForOwner = false)
+    private async Task<DateTimeOffset?> RefreshAsync(CancellationToken cancellationToken, bool manual = false,
+        bool refreshCodex = true, ClaudePoll? poll = null)
     {
-        // Polling is authoritative (ADR 002); notifications are best-effort hints and may be coalesced.
-        if (_viewModel is null) return;
-        // Periodic/resume requests must yield to the owner, then perform their pending refresh.
-        // Returning immediately here would consume a due retry without doing any work.
-        if (resume || waitForOwner) await _refreshGate.WaitAsync(cancellationToken);
+        if (_viewModel is null) return null;
+        bool WantsCodex() => refreshCodex && CodexFeaturesEnabled() && _codexCoordinator is not null;
+        bool WantsClaude() => _settings.ShowClaudeUsage && _claudeRuntime.IsConfigured;
+        if (poll.HasValue) await _refreshGate.WaitAsync(cancellationToken);
         else if (!await _refreshGate.WaitAsync(0, cancellationToken))
         {
-            if (manual)
-            {
-                ManualRefreshBusyDecision decision = _manualRefreshState.RequestWhileBusy();
-                if (decision.JoinTask is { } current)
-                {
-                    try
-                    {
-                        await current.WaitAsync(cancellationToken);
-                    }
-                    catch (Exception exception) when (exception is not OperationCanceledException)
-                    {
-                        // 合流先のowner呼び出しが既に失敗表示へ反映済みのため、ここでは再送出しない。
-                    }
-                }
-            }
-            return;
+            if (!manual) return null;
+            return await _manualRefreshState.Join(WantsCodex(), WantsClaude()).WaitAsync(cancellationToken);
         }
-        bool scheduleFollowUp;
+        DateTimeOffset? claudeFinishedAt = null;
         try
         {
-            if (refreshCodex && CodexFeaturesEnabled() && _codexCoordinator is not null)
+            // A settings change can supersede a normal poll while it waits behind another owner.
+            // Any manual request that joined in the meantime still owns its requested work.
+            if (poll is not { Resume: false, Retry: false } normal || normal.Revision == _claudeSchedule.Revision)
+                _manualRefreshState.Request(WantsCodex(), WantsClaude() || poll is { Resume: true }, manual);
+            while (_manualRefreshState.TakeNext() is { } provider)
             {
-                _manualRefreshState.Enter(RefreshPhase.Codex);
-                try
+                if (provider == UsageProvider.Codex)
                 {
-                    await _codexCoordinator.RefreshAsync(CodexRefreshOrigin.Manual, cancellationToken);
+                    if (CodexFeaturesEnabled()) await RefreshCodexAsync(cancellationToken);
                 }
-                catch (Exception exception) when (exception is not OperationCanceledException)
+                else
                 {
-                    _services.Diagnostic("codex-refresh-failure", exception);
-                    _viewModel.Apply(UsageSnapshot.Loading(UsageProvider.Codex, DateTimeOffset.UtcNow) with
-                    {
-                        Availability = UsageAvailability.Error,
-                        Reason = "CODEX_REFRESH_EXCEPTION",
-                    });
-                }
-            }
-            Task? claudeRefresh = null;
-            if (resume)
-            {
-                claudeRefresh = _claudeRuntime.RefreshAfterResumeAsync(ConsumeClaudeResume, cancellationToken);
-            }
-            else if (_settings.ShowClaudeUsage && _claudeRuntime.IsConfigured)
-            {
-                claudeRefresh = _claudeRuntime.RefreshAsync(
-                    _settings.ClaudeUsageAcquisitionMode,
-                    manual,
-                    DateTimeOffset.UtcNow,
-                    cancellationToken);
-            }
-            if (claudeRefresh is not null)
-            {
-                _manualRefreshState.Enter(RefreshPhase.Claude, claudeRefresh);
-                try
-                {
-                    await claudeRefresh;
-                }
-                catch (Exception exception) when (exception is not OperationCanceledException)
-                {
-                    _services.Diagnostic("claude-refresh-failure", exception);
-                    _viewModel.Apply(UsageSnapshot.Loading(UsageProvider.Claude, DateTimeOffset.UtcNow) with
-                    {
-                        Availability = UsageAvailability.Error,
-                        Reason = "CLAUDE_REFRESH_EXCEPTION",
-                    });
+                    bool attempted = await RefreshClaudeAsync(poll is { Resume: true }, _manualRefreshState.Manual, cancellationToken);
+                    if (attempted) claudeFinishedAt = _claudeSchedule.Now;
                 }
             }
+            return claudeFinishedAt;
         }
         finally
         {
-            scheduleFollowUp = _manualRefreshState.CompleteOwner();
+            _manualRefreshState.Complete(claudeFinishedAt);
             _refreshGate.Release();
             _claudeSchedule.Changed();
         }
-        if (scheduleFollowUp)
+    }
+
+    private async Task<bool> RefreshClaudeAsync(bool resume, bool manual, CancellationToken cancellationToken)
+    {
+        bool enabled = _settings.ShowClaudeUsage && _claudeRuntime.IsConfigured;
+        var mode = _settings.ClaudeUsageAcquisitionMode;
+        try
         {
-            _manualRefreshState.BeginDrain();
-            try { await RefreshAsync(cancellationToken, manual: true); }
-            finally { _manualRefreshState.EndDrain(); }
+            if (resume)
+            {
+                bool eligible = enabled && _settings.ClaudeSetupCompleted && mode != ClaudeUsageAcquisitionMode.StatusLineOnly;
+                await _claudeRuntime.RefreshAfterResumeAsync(ConsumeClaudeResume, cancellationToken);
+                return eligible;
+            }
+            if (!enabled) return false;
+            await _claudeRuntime.RefreshAsync(mode, manual, _claudeSchedule.Now, cancellationToken);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            _services.Diagnostic("claude-refresh-failure", exception);
+            _viewModel!.Apply(UsageSnapshot.Loading(UsageProvider.Claude, _claudeSchedule.Now) with
+            {
+                Availability = UsageAvailability.Error,
+                Reason = "CLAUDE_REFRESH_EXCEPTION",
+            });
+        }
+        return mode != ClaudeUsageAcquisitionMode.StatusLineOnly;
+    }
+
+    private async Task RefreshCodexAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            await _codexCoordinator!.RefreshAsync(CodexRefreshOrigin.Manual, cancellationToken);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            _services.Diagnostic("codex-refresh-failure", exception);
+            _viewModel!.Apply(UsageSnapshot.Loading(UsageProvider.Codex, DateTimeOffset.UtcNow) with
+            {
+                Availability = UsageAvailability.Error,
+                Reason = "CODEX_REFRESH_EXCEPTION",
+            });
         }
     }
 
@@ -926,7 +939,6 @@ public sealed class WidgetHost : IAsyncDisposable
         if (_workPollTask is not null) try { await _workPollTask; } catch (Exception) { }
         if (_workRuntime is not null) await _workRuntime.DisposeAsync();
         _workSetupWindow?.Close();
-        _claudeSchedule.Dispose();
         if (_codexCoordinator is not null) await _codexCoordinator.DisposeAsync();
         if (_claudeListener is not null) await _claudeListener.DisposeAsync();
         _background?.Dispose();

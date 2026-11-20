@@ -9,6 +9,32 @@ namespace AiUsageMonitor.Codex.Tests;
 public sealed class CodexAppServerProcessTests
 {
     [Fact]
+    public async Task NullableWindowKeepsTheSameConnectionForTheNextRead()
+    {
+        string home = Directory.CreateTempSubdirectory("nullable-window-").FullName;
+        int starts = 0;
+        try
+        {
+            await using var client = new CodexUsageClient(new(FindFakeServer(), home, TimeSpan.FromSeconds(5),
+                _ => { starts++; return new CountingDisposable(); }));
+            for (int i = 0; i < 3; i++)
+            {
+                var snapshot = await client.ReadAsync(CancellationToken.None);
+                if (i == 1)
+                {
+                    Assert.Equal(UsageAvailability.Unsupported, snapshot.Availability);
+                    Assert.Equal("SCHEMA_UNSUPPORTED", snapshot.Reason);
+                    continue;
+                }
+                Assert.Equal(UsageAvailability.Available, snapshot.Availability);
+                Assert.Null(Assert.Single(snapshot.Windows).WindowDurationMins);
+            }
+            Assert.Equal(1, starts);
+        }
+        finally { Directory.Delete(home, true); }
+    }
+
+    [Fact]
     public async Task StartsRealChildCompletesHandshakeAndDisposesTwice()
     {
         string executable = FindFakeServer();

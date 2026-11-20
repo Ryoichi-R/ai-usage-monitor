@@ -24,6 +24,8 @@ param(
     [string]$OutputRoot,
     [switch]$SelectOutputRoot,
     [switch]$RevealOutput,
+    [string]$TemporaryParent = [IO.Path]::GetTempPath(),
+    [string]$BackupParent = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData),
     [switch]$UseLegacyWpf
 )
 
@@ -122,12 +124,12 @@ function Sync-DirectoryContents {
         throw "Sync source is not a directory: $sourceFull"
     }
     $sourceItems = @(Get-ChildItem -LiteralPath $sourceFull -Recurse -Force)
-    $destinationItems = if (Test-Path -LiteralPath $destinationFull -PathType Container) {
+    $destinationItems = @(if (Test-Path -LiteralPath $destinationFull -PathType Container) {
         @(Get-ChildItem -LiteralPath $destinationFull -Recurse -Force)
     }
     else {
         @()
-    }
+    })
     $reparsePoint = @($sourceItems + $destinationItems) |
         Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint } |
         Select-Object -First 1
@@ -315,21 +317,23 @@ $outputDir = Assert-ManagedDirectory -Path (Join-Path $managedRoot $outputName) 
 $mutexHash = [Convert]::ToHexString(
     [Security.Cryptography.SHA256]::HashData(
         [Text.Encoding]::UTF8.GetBytes($projectRoot.ToUpperInvariant()))).Substring(0, 16)
-$temporaryRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([IO.Path]::DirectorySeparatorChar)
+$temporaryRoot = [IO.Path]::GetFullPath($TemporaryParent)
 $stagingParentName = "AiUsageMonitorStaging-$mutexHash"
-$stagingParent = Assert-ManagedDirectory -Path (Join-Path $temporaryRoot $stagingParentName) -Root $temporaryRoot -ExpectedLeaf $stagingParentName
-$stagingManagedRoot = Assert-ManagedDirectory -Path (Join-Path $stagingParent 'AiUsageMonitorBuilds') -Root $stagingParent -ExpectedLeaf 'AiUsageMonitorBuilds'
-$buildArtifacts = Assert-PathWithinRoot -Path (Join-Path $stagingManagedRoot '.build') -Root $stagingManagedRoot
-$stagingName = ".staging-ai-usage-monitor-$Runtime-$([guid]::NewGuid().ToString('N'))"
-$stagingDir = Assert-ManagedDirectory -Path (Join-Path $stagingManagedRoot $stagingName) -Root $stagingManagedRoot -ExpectedLeaf $stagingName
 $backupName = "_backup-ai-usage-monitor-$Runtime"
-$localAppDataRoot = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+$localAppDataRoot = [IO.Path]::GetFullPath($BackupParent)
+foreach ($parameter in @('TemporaryParent', 'BackupParent')) {
+    if ($PSBoundParameters.ContainsKey($parameter)) {
+        $parent = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($PSBoundParameters[$parameter]))
+        $null = Assert-ManagedDirectory -Path $parent -Root $parent -ExpectedLeaf (Split-Path -Leaf $parent)
+    }
+}
 $backupRootName = 'AiUsageMonitorBackups'
 $backupRoot = Assert-ManagedDirectory -Path (Join-Path $localAppDataRoot $backupRootName) -Root $localAppDataRoot -ExpectedLeaf $backupRootName
 $backupDir = Assert-ManagedDirectory -Path (Join-Path $backupRoot $backupName) -Root $backupRoot -ExpectedLeaf $backupName
 $publishScript = Assert-PathWithinRoot -Path (Join-Path $projectRoot 'scripts/publish-ai-usage-monitor.ps1') -Root $projectRoot
 $updateMutex = [Threading.Mutex]::new($false, "Local\AiUsageMonitor-Rebuild-$mutexHash")
 $updateLockTaken = $false
+$stagingManagedRoot = $null
 $published = $false
 $backupPrepared = $false
 
@@ -343,6 +347,12 @@ try {
     if (-not $updateLockTaken) {
         throw 'Another AI Usage Monitor rebuild is already running. Wait for it to finish, then try again.'
     }
+
+    $stagingParent = Assert-ManagedDirectory -Path (Join-Path $temporaryRoot $stagingParentName) -Root $temporaryRoot -ExpectedLeaf $stagingParentName
+    $stagingManagedRoot = Assert-ManagedDirectory -Path (Join-Path $stagingParent 'AiUsageMonitorBuilds') -Root $stagingParent -ExpectedLeaf 'AiUsageMonitorBuilds'
+    $buildArtifacts = Assert-PathWithinRoot -Path (Join-Path $stagingManagedRoot '.build') -Root $stagingManagedRoot
+    $stagingName = ".staging-ai-usage-monitor-$Runtime-$([guid]::NewGuid().ToString('N'))"
+    $stagingDir = Assert-ManagedDirectory -Path (Join-Path $stagingManagedRoot $stagingName) -Root $stagingManagedRoot -ExpectedLeaf $stagingName
 
     New-Item -ItemType Directory -Path $managedRoot -Force | Out-Null
 
@@ -468,23 +478,25 @@ try {
     }
 }
 finally {
-    if (Test-Path -LiteralPath $stagingDir) {
-        $safeStaging = Assert-ManagedDirectory -Path $stagingDir -Root $stagingManagedRoot -ExpectedLeaf $stagingName
-        Remove-Item -LiteralPath $safeStaging -Recurse -Force
+    try {
+        if ($updateLockTaken -and $stagingManagedRoot) {
+            if (Test-Path -LiteralPath $stagingManagedRoot) {
+                $safeStagingRoot = Assert-ManagedDirectory `
+                    -Path $stagingManagedRoot `
+                    -Root $stagingParent `
+                    -ExpectedLeaf 'AiUsageMonitorBuilds'
+                Remove-Item -LiteralPath $safeStagingRoot -Recurse -Force
+            }
+            if ((Test-Path -LiteralPath $stagingParent) -and
+                @(Get-ChildItem -LiteralPath $stagingParent -Force).Count -eq 0) {
+                Remove-Item -LiteralPath $stagingParent -Force
+            }
+        }
     }
-    if (Test-Path -LiteralPath $stagingManagedRoot) {
-        $safeStagingRoot = Assert-ManagedDirectory `
-            -Path $stagingManagedRoot `
-            -Root $stagingParent `
-            -ExpectedLeaf 'AiUsageMonitorBuilds'
-        Remove-Item -LiteralPath $safeStagingRoot -Recurse -Force
+    finally {
+        try {
+            if ($updateLockTaken) { $updateMutex.ReleaseMutex() }
+        }
+        finally { $updateMutex.Dispose() }
     }
-    if ((Test-Path -LiteralPath $stagingParent) -and
-        @(Get-ChildItem -LiteralPath $stagingParent -Force).Count -eq 0) {
-        Remove-Item -LiteralPath $stagingParent -Force
-    }
-    if ($updateLockTaken) {
-        $updateMutex.ReleaseMutex()
-    }
-    $updateMutex.Dispose()
 }

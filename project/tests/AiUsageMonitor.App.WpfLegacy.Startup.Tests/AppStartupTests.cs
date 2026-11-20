@@ -199,7 +199,25 @@ public sealed class AppStartupTests
                         }
                     };
                     setupTimer.Start();
-                    menu.Items[0].PerformClick();
+                    // Open setup from the editor while Claude display is disabled. The editor's
+                    // original copy still has the old completion flag when it saves.
+                    var saveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(20) };
+                    saveTimer.Tick += (_, _) =>
+                    {
+                        if (!setupOpened && setupFailure is null) return;
+                        saveTimer.Stop();
+                        var editor = app.Windows.OfType<SettingsWindow>().Single();
+                        editor.RefreshBox.Text = "600";
+                        editor.SaveButton.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
+                    };
+                    _ = app.Dispatcher.BeginInvoke(() =>
+                    {
+                        var editor = app.Windows.OfType<SettingsWindow>().Single();
+                        saveTimer.Start();
+                        editor.ClaudeSetupButton.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
+                    });
+                    menu.Items[2].PerformClick();
+                    saveTimer.Stop();
                     for (int attempt = 0; attempt < 100 && !setupOpened && setupFailure is null; attempt++)
                     {
                         await Task.Delay(10);
@@ -211,9 +229,10 @@ public sealed class AppStartupTests
                     {
                         saved = JsonSerializer.Deserialize<AppSettings>(
                             File.ReadAllText(paths.SettingsFilePath))!;
-                        if (saved.ClaudeSetupCompleted) break;
+                        if (saved.RefreshIntervalSeconds == 600) break;
                         await Task.Delay(10);
                     }
+                    Assert.Equal(600, saved.RefreshIntervalSeconds);
                     Assert.True(saved.ShowClaudeUsage);
                     Assert.True(saved.ClaudeSetupCompleted);
                     completed = true;

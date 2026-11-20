@@ -14,6 +14,7 @@ public sealed record WorkStatusEvent([property: JsonRequired] int Protocol, [pro
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool? InputPending = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool OrdinaryPrompt = false,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool ModelRequest = false);
+public sealed record ShownQuestion(string SessionId, string Id, DateTimeOffset At);
 // Unconfirmed: the card's tool call has not reported a result yet. A call that failed before showing the card never does.
 public sealed record WorkQuestion(string SessionId, string Id,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] DateTimeOffset? OpenedAt = null,
@@ -49,6 +50,9 @@ public sealed class WorkStatusModel : IWorkStatusView
     [JsonRequired] public HashSet<string> AcknowledgedIds { get; set; } = [];
     [JsonRequired] public HashSet<string> Imports { get; set; } = [];
     public List<WorkQuestion> PendingQuestions { get; set; } = [];
+    public const int MaxEarlyConfirmations = 256;
+    public static TimeSpan ConfirmationLifetime => TimeSpan.FromHours(24);
+    public List<ShownQuestion> EarlyConfirmations { get; set; } = [];
     public HashSet<string> AnsweredQuestionIds { get; set; } = [];
     // Set once Codex has reported a shown asynchronous card. Without that evidence, unconfirmed cards are never retired.
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] public bool QuestionResultsObserved { get; set; }
@@ -95,18 +99,27 @@ public sealed class WorkStatusModel : IWorkStatusView
                 int pending = PendingQuestions.FindIndex(q => q.SessionId == value.SessionId && q.Id == id);
                 if (value.Kind == WorkEventKind.QuestionOpened)
                 {
+                    bool shown = EarlyConfirmations.RemoveAll(q => q.SessionId == value.SessionId && q.Id == id) > 0;
                     if (value.At < lastOrdinaryPromptAt) AnsweredQuestionIds.Add(key);
                     else if (!AnsweredQuestionIds.Contains(key) && pending < 0)
-                        PendingQuestions.Add(new(value.SessionId, id, value.At, Unconfirmed: true));
+                        PendingQuestions.Add(new(value.SessionId, id, value.At, Unconfirmed: !shown));
                 }
                 else if (value.Kind == WorkEventKind.QuestionShown)
                 {
                     QuestionResultsObserved = true;
                     if (pending >= 0) PendingQuestions[pending] = PendingQuestions[pending] with { Unconfirmed = false };
+                    else if (!AnsweredQuestionIds.Contains(key) && !(value.At < lastOrdinaryPromptAt) &&
+                        !EarlyConfirmations.Exists(q => q.SessionId == value.SessionId && q.Id == id))
+                    {
+                        EarlyConfirmations.Add(new(value.SessionId, id, value.At));
+                        if (EarlyConfirmations.Count > MaxEarlyConfirmations)
+                            EarlyConfirmations.Remove(EarlyConfirmations.MinBy(q => q.At)!);
+                    }
                 }
                 else
                 {
                     AnsweredQuestionIds.Add(key);
+                    EarlyConfirmations.RemoveAll(q => q.SessionId == value.SessionId && q.Id == id);
                     PendingQuestions.RemoveAll(q => q.SessionId == value.SessionId && q.Id == id);
                 }
             }
@@ -175,6 +188,13 @@ public sealed class WorkStatusModel : IWorkStatusView
 
     private void RetireQuestions(string sessionId, DateTimeOffset? before = null, bool unconfirmedOnly = false)
     {
+        if (!unconfirmedOnly)
+            EarlyConfirmations.RemoveAll(q =>
+            {
+                if (q.SessionId != sessionId || q.At >= before) return false;
+                AnsweredQuestionIds.Add(sessionId + ":" + q.Id);
+                return true;
+            });
         PendingQuestions.RemoveAll(question =>
         {
             if (question.SessionId != sessionId || (before is not null && question.OpenedAt >= before) ||

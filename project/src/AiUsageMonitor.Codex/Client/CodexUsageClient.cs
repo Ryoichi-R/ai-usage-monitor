@@ -85,9 +85,10 @@ public sealed class CodexUsageClient : IAsyncDisposable
         out AccountIdentity identity)
     {
         identity = new(null);
-        if (!response.TryGetProperty("account", out JsonElement account) ||
+        if (response.ValueKind != JsonValueKind.Object || !response.TryGetProperty("account", out JsonElement account) ||
             account.ValueKind != JsonValueKind.Object ||
             !account.TryGetProperty("type", out JsonElement type) ||
+            type.ValueKind != JsonValueKind.String ||
             !string.Equals(type.GetString(), "chatgpt", StringComparison.OrdinalIgnoreCase))
             return false;
 
@@ -98,11 +99,16 @@ public sealed class CodexUsageClient : IAsyncDisposable
 
     public static UsageSnapshot Parse(JsonElement response, DateTimeOffset receivedAt)
     {
+        if (response.ValueKind != JsonValueKind.Object)
+            return Unavailable(receivedAt, UsageAvailability.Unsupported, "SCHEMA_UNSUPPORTED");
         JsonElement bucket;
         if (response.TryGetProperty("rateLimitsByLimitId", out JsonElement byId) && byId.ValueKind == JsonValueKind.Object && byId.TryGetProperty("codex", out JsonElement codex)) bucket = codex;
         else if (response.TryGetProperty("rateLimits", out JsonElement legacy)) bucket = legacy;
-        else return new(UsageProvider.Codex, receivedAt, receivedAt, UsageAvailability.Unsupported, "METHOD_UNSUPPORTED", null, [], null, false, null);
+        else return Unavailable(receivedAt, UsageAvailability.Unsupported,
+            byId.ValueKind is JsonValueKind.Undefined or JsonValueKind.Object ? "METHOD_UNSUPPORTED" : "SCHEMA_UNSUPPORTED");
 
+        if (bucket.ValueKind != JsonValueKind.Object)
+            return Unavailable(receivedAt, UsageAvailability.Unsupported, "SCHEMA_UNSUPPORTED");
         string? limitId = GetString(bucket, "limitId");
         string? limitName = GetString(bucket, "limitName");
         string? reachedType = GetString(bucket, "rateLimitReachedType");
@@ -165,12 +171,11 @@ public sealed class CodexUsageClient : IAsyncDisposable
             !TryDecimal(GetString(value, "used"), out decimal used) ||
             !TryDecimal(GetString(value, "limit"), out decimal limit) ||
             limit <= 0 ||
-            !value.TryGetProperty("remainingPercent", out JsonElement remainingValue) ||
+            !TryGetNumericProperty(value, "remainingPercent", out JsonElement remainingValue) ||
             !remainingValue.TryGetInt32(out int remainingPercent))
             return null;
         DateTimeOffset? reset = null;
-        if (value.TryGetProperty("resetsAt", out JsonElement resetValue) &&
-            resetValue.ValueKind == JsonValueKind.Number &&
+        if (TryGetNumericProperty(value, "resetsAt", out JsonElement resetValue) &&
             resetValue.TryGetInt64(out long seconds))
         {
             try
@@ -210,9 +215,9 @@ public sealed class CodexUsageClient : IAsyncDisposable
     private static void AddWindow(JsonElement bucket, string property, string? limitId, string? limitName, string? reachedType, DateTimeOffset receivedAt, List<UsageWindowSnapshot> output)
     {
         if (!bucket.TryGetProperty(property, out JsonElement window) || window.ValueKind != JsonValueKind.Object || !TryNumber(window, "usedPercent", out double used) || !double.IsFinite(used)) return;
-        int? duration = window.TryGetProperty("windowDurationMins", out JsonElement durationElement) && durationElement.TryGetInt32(out int value) ? value : null;
+        int? duration = TryGetNumericProperty(window, "windowDurationMins", out JsonElement durationElement) && durationElement.TryGetInt32(out int value) ? value : null;
         DateTimeOffset? reset = null;
-        if (window.TryGetProperty("resetsAt", out JsonElement resetElement) && resetElement.TryGetInt64(out long seconds))
+        if (TryGetNumericProperty(window, "resetsAt", out JsonElement resetElement) && resetElement.TryGetInt64(out long seconds))
         {
             try
             {
@@ -225,7 +230,10 @@ public sealed class CodexUsageClient : IAsyncDisposable
     }
 
     private static string? GetString(JsonElement element, string property) => element.TryGetProperty(property, out JsonElement value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
-    private static bool TryNumber(JsonElement element, string property, out double value) { value = 0; return element.TryGetProperty(property, out JsonElement number) && number.TryGetDouble(out value); }
+    private static bool TryGetNumericProperty(JsonElement element, string property, out JsonElement value) =>
+        element.TryGetProperty(property, out value) && value.ValueKind == JsonValueKind.Number;
+
+    private static bool TryNumber(JsonElement element, string property, out double value) { value = 0; return TryGetNumericProperty(element, property, out JsonElement number) && number.TryGetDouble(out value); }
     private async Task ResetAsync() { if (_server is not null) { await _server.DisposeAsync().ConfigureAwait(false); _server = null; } }
     private void OnNotification(string method) { if (method == "account/rateLimits/updated") RateLimitsUpdated?.Invoke(); }
     public async ValueTask DisposeAsync() => await ResetAsync().ConfigureAwait(false);

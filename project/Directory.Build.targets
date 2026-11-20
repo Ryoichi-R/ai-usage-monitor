@@ -17,13 +17,19 @@
       <_BuildUtc>$([System.DateTime]::UtcNow.ToString('O'))</_BuildUtc>
       <_BuildInfoFile>$(IntermediateOutputPath)build-info.json</_BuildInfoFile>
     </PropertyGroup>
-    <Exec Command="git -C &quot;$(MSBuildThisFileDirectory)..&quot; rev-parse HEAD"
+    <Exec Command="git -C &quot;$(MSBuildThisFileDirectory)..&quot; rev-parse --show-prefix"
+          ConsoleToMSBuild="true" IgnoreExitCode="true" IgnoreStandardErrorWarningFormat="true"
+          StandardOutputImportance="Low" StandardErrorImportance="Low" EchoOff="true">
+      <Output TaskParameter="ConsoleOutput" ItemName="_BuildGitPrefix" />
+      <Output TaskParameter="ExitCode" PropertyName="_BuildGitPrefixExit" />
+    </Exec>
+    <Exec Condition="'$(_BuildGitPrefixExit)' == '0' and '@(_BuildGitPrefix->Count())' == '0'" Command="git -C &quot;$(MSBuildThisFileDirectory)..&quot; rev-parse HEAD"
           ConsoleToMSBuild="true" IgnoreExitCode="true" IgnoreStandardErrorWarningFormat="true"
           StandardOutputImportance="Low" StandardErrorImportance="Low" EchoOff="true">
       <Output TaskParameter="ConsoleOutput" ItemName="_BuildGitSource" />
       <Output TaskParameter="ExitCode" PropertyName="_BuildGitSourceExitCode" />
     </Exec>
-    <Exec Command="git -C &quot;$(MSBuildThisFileDirectory)..&quot; status --porcelain --untracked-files=normal"
+    <Exec Condition="'$(_BuildGitPrefixExit)' == '0' and '@(_BuildGitPrefix->Count())' == '0'" Command="git -C &quot;$(MSBuildThisFileDirectory)..&quot; status --porcelain --untracked-files=normal"
           ConsoleToMSBuild="true" IgnoreExitCode="true" IgnoreStandardErrorWarningFormat="true"
           StandardOutputImportance="Low" StandardErrorImportance="Low" EchoOff="true">
       <Output TaskParameter="ConsoleOutput" ItemName="_BuildGitStatus" />

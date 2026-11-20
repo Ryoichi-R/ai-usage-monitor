@@ -1,48 +1,25 @@
+using AiUsageMonitor.Core.Usage;
 namespace AiUsageMonitor.App.Tests;
 
 public sealed class ClaudeManualRefreshStateTests
 {
-    [Fact]
-    public void MultipleRequestsDuringCodexCoalesceIntoOneFollowUp()
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(false, true, true)]
+    [InlineData(true, false, true)]
+    public async Task JoinedRequestsShareCompletionAndRetainRequestedProviders(bool ownerCodex, bool manualCodex, bool expected)
     {
         var state = new ClaudeManualRefreshState();
-        state.Enter(RefreshPhase.Codex);
-
-        Assert.True(state.RequestWhileBusy().WasCoalesced);
-        Assert.True(state.RequestWhileBusy().WasCoalesced);
-        Assert.True(state.CompleteOwner());
-        Assert.False(state.CompleteOwner());
-    }
-
-    [Fact]
-    public async Task RequestDuringClaudeJoinsCurrentTaskWithoutPendingFollowUp()
-    {
-        var completion = new TaskCompletionSource(
-            TaskCreationOptions.RunContinuationsAsynchronously);
-        var state = new ClaudeManualRefreshState();
-        state.Enter(RefreshPhase.Claude, completion.Task);
-
-        ManualRefreshBusyDecision decision = state.RequestWhileBusy();
-        Assert.Same(completion.Task, decision.JoinTask);
-        Assert.False(decision.WasCoalesced);
-
-        completion.SetResult();
-        await decision.JoinTask!;
-        Assert.False(state.CompleteOwner());
-    }
-
-    [Fact]
-    public void RequestDuringDrainDoesNotCreateRecursiveFollowUp()
-    {
-        var state = new ClaudeManualRefreshState();
-        state.BeginDrain();
-        state.Enter(RefreshPhase.Codex);
-
-        ManualRefreshBusyDecision decision = state.RequestWhileBusy();
-
-        Assert.Null(decision.JoinTask);
-        Assert.False(decision.WasCoalesced);
-        Assert.False(state.CompleteOwner());
-        state.EndDrain();
+        state.Request(ownerCodex, claude: true, manual: false);
+        Task first = state.Join(manualCodex, claude: true);
+        Task second = state.Join(false, claude: true);
+        Assert.Same(first, second);
+        Assert.False(first.IsCompleted);
+        if (expected) Assert.Equal(UsageProvider.Codex, state.TakeNext());
+        Assert.Equal(UsageProvider.Claude, state.TakeNext());
+        Assert.Null(state.TakeNext());
+        state.Complete(null);
+        await first;
+        Assert.Null(state.TakeNext());
     }
 }

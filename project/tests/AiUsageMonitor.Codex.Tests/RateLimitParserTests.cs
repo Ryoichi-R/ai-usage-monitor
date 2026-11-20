@@ -6,6 +6,41 @@ namespace AiUsageMonitor.Codex.Tests;
 
 public sealed class RateLimitParserTests
 {
+    // Codex CLI 0.169.1: codex app-server generate-json-schema, v2/RateLimitWindow.
+    [Theory]
+    [InlineData(", \"windowDurationMins\": null, \"resetsAt\": 100", null, 100)]
+    [InlineData(", \"windowDurationMins\": 300, \"resetsAt\": null", 300, null)]
+    [InlineData(", \"windowDurationMins\": null, \"resetsAt\": null", null, null)]
+    [InlineData("", null, null)]
+    [InlineData(", \"windowDurationMins\": 300, \"resetsAt\": 100", 300, 100)]
+    public void OptionalWindowFieldsDoNotHideOtherComponents(string fields, int? minutes, int? seconds)
+    {
+        using var doc = JsonDocument.Parse($$$$"""
+            {"rateLimits":{"primary":{"usedPercent":24{{{{fields}}}}},"secondary":{"usedPercent":80},
+            "credits":{"hasCredits":true,"unlimited":false,"balance":"3"}}}
+            """);
+        var snapshot = CodexUsageClient.Parse(doc.RootElement, DateTimeOffset.UnixEpoch);
+        Assert.Equal(UsageAvailability.Available, snapshot.Availability);
+        Assert.Equal(3m, snapshot.Credits);
+        Assert.Equal([24d, 80d], snapshot.Windows.Select(w => w.UsedPercent));
+        Assert.Equal(minutes, snapshot.Windows[0].WindowDurationMins);
+        Assert.Equal(seconds, snapshot.Windows[0].ResetsAt?.ToUnixTimeSeconds());
+    }
+
+    [Theory]
+    [InlineData("null")]
+    [InlineData("\"50\"")]
+    public void WrongNumericTypesOmitOnlyAffectedComponents(string value)
+    {
+        using var doc = JsonDocument.Parse($$$$"""
+            {"rateLimits":{"primary":{"usedPercent":{{{{value}}}}},"secondary":{"usedPercent":80},
+            "individualLimit":{"used":"2","limit":"10","remainingPercent":{{{{value}}}} }}}
+            """);
+        var snapshot = CodexUsageClient.Parse(doc.RootElement, DateTimeOffset.UnixEpoch);
+        Assert.Equal(80, Assert.Single(snapshot.Windows).UsedPercent);
+        Assert.Null(snapshot.IndividualLimit);
+    }
+
     [Fact]
     public void PrefersCodexBucketAndMapsBothWindows()
     {

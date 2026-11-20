@@ -26,6 +26,8 @@ bool periodicRecovery = codexHome?.Contains(
 bool disposeRace = codexHome?.Contains(
     "dispose-race",
     StringComparison.OrdinalIgnoreCase) == true;
+bool nullableWindow = codexHome?.Contains("nullable-window", StringComparison.Ordinal) == true;
+int nullableReads = 0;
 int rateLimitReadCount = 0;
 int accountReadCount = 0;
 double usedPercent = accountB ? 70 : 25;
@@ -82,6 +84,7 @@ while (await Console.In.ReadLineAsync() is { } line)
                     ? new { type = "apiKey", email = (string?)null }
                     : new { type = "chatgpt", email },
             },
+            "account/rateLimits/read" when nullableWindow && ++nullableReads == 2 => new { rateLimits = "unknown" },
             "account/rateLimits/read" => new
             {
                 rateLimits = new
@@ -90,7 +93,7 @@ while (await Console.In.ReadLineAsync() is { } line)
                     primary = new
                     {
                         usedPercent,
-                        windowDurationMins = 300,
+                        windowDurationMins = nullableWindow ? (int?)null : 300,
                         resetsAt = DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds(),
                     },
                     credits = new

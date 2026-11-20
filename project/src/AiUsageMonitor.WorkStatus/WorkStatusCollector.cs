@@ -60,6 +60,12 @@ public sealed class WorkStatusCollector
             ? Directory.EnumerateFiles(events, "*.json").ToHashSet(StringComparer.Ordinal)
             : new(StringComparer.Ordinal);
         WorkStatusModel? candidate = null;
+        bool Expired(ShownQuestion q) => now - q.At > WorkStatusModel.ConfirmationLifetime;
+        if (_view.Model.EarlyConfirmations.Exists(Expired))
+        {
+            candidate = WorkStatusStore.Copy(_view.Model);
+            candidate.EarlyConfirmations.RemoveAll(Expired);
+        }
         var processed = new List<(string Path, string Id)>();
         _invalidFiles.RemoveWhere(path => !paths.Contains(path));
         foreach (string path in _invalidProviders.Keys.Where(path => !_invalidFiles.Contains(path)).ToArray())
@@ -98,6 +104,7 @@ public sealed class WorkStatusCollector
         // Commit state and deduplication before deleting any processed spool file.
         if (candidate is not null)
         {
+            candidate.EarlyConfirmations.RemoveAll(Expired);
             _store.Save(candidate);
             foreach (var item in processed)
             {
