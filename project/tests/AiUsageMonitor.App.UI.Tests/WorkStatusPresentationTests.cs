@@ -117,7 +117,7 @@ public sealed partial class WorkStatusPresentationTests
         Assert.Equal("作業中 3 / 質問待ち", view.Rows[0].Status);
         model.Apply(new(1, "stop", WorkProvider.CodexDesktop, "s0", "t", WorkEventKind.StopCandidate, now.AddSeconds(3), true));
         view.Update(model, true, true, null, now.AddSeconds(4));
-        Assert.Equal("作業中 3 / 質問待ち", view.Rows[0].Status);
+        Assert.Equal("作業中 3", view.Rows[0].Status);
         Assert.Equal("—", view.Rows[1].Status);
     }
 

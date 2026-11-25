@@ -22,7 +22,8 @@ public sealed record WorkQuestion(string SessionId, string Id,
 public sealed record WorkSession(WorkProvider Provider, string SessionId, string TurnId,
     WorkSessionState State, DateTimeOffset At, long Order, bool CompletionRetractable = false,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool InputPending = false,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] DateTimeOffset? LastOrdinaryPromptAt = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] DateTimeOffset? LastOrdinaryPromptAt = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] DateTimeOffset? LastResponseEndedAt = null);
 public sealed record WorkNotice(string Id, WorkProvider Provider, string SessionId, string TurnId,
     WorkSessionState State, DateTimeOffset At);
 public sealed record WorkStatusSummary(int Running, int Waiting, int Unknown, int Completed,
@@ -74,6 +75,13 @@ public sealed class WorkStatusModel : IWorkStatusView
         (value.Kind is not (WorkEventKind.QuestionOpened or WorkEventKind.QuestionAnswered or WorkEventKind.QuestionShown) ||
             value.QuestionIds is { Length: > 0 });
 
+    // Older snapshots already record the last stop as the session state and timestamp.
+    private static DateTimeOffset? ResponseEndedAt(WorkSession? session) => session?.LastResponseEndedAt ?? (session is
+    {
+        Provider: WorkProvider.CodexDesktop, State: WorkSessionState.StopCandidate or WorkSessionState.Completed
+            or WorkSessionState.Interrupted or WorkSessionState.Failed
+    } ? session.At : null);
+
     public bool Apply(WorkStatusEvent value)
     {
         ArgumentNullException.ThrowIfNull(value);
@@ -86,10 +94,17 @@ public sealed class WorkStatusModel : IWorkStatusView
             lastOrdinaryPromptAt = value.At;
             RetireQuestions(value.SessionId, value.At);
         }
+        bool sameTurn = previous is null || previous.TurnId.Length == 0 || value.TurnId.Length == 0 ||
+            previous.TurnId == value.TurnId;
+        bool codexResponseEnded = sameTurn && value.Provider == WorkProvider.CodexDesktop &&
+            value.Kind is WorkEventKind.StopCandidate or WorkEventKind.Completed or WorkEventKind.Interrupted or WorkEventKind.Failed;
+        DateTimeOffset? responseEndedAt = ResponseEndedAt(previous);
+        if (codexResponseEnded && (responseEndedAt is null || value.At > responseEndedAt))
+            responseEndedAt = value.At;
         // Codex reports every shown card before it requests the model again or stops. A card still unconfirmed
         // at that boundary came from a call that failed before showing it (for example, invalid arguments).
         if (QuestionResultsObserved && value.Provider == WorkProvider.CodexDesktop &&
-            (value.ModelRequest || value.Kind is WorkEventKind.StopCandidate or WorkEventKind.Completed))
+            (value.ModelRequest || sameTurn && value.Kind is WorkEventKind.StopCandidate or WorkEventKind.Completed))
             RetireQuestions(value.SessionId, value.At, unconfirmedOnly: true);
         if (value.QuestionIds is not null)
         {
@@ -135,12 +150,11 @@ public sealed class WorkStatusModel : IWorkStatusView
         {
             // A later activity can arrive before its prompt. Retain the question boundary
             // without rolling back the newer session state.
-            if (lastOrdinaryPromptAt != previous.LastOrdinaryPromptAt)
-                Sessions[index] = previous with { LastOrdinaryPromptAt = lastOrdinaryPromptAt };
+            if (lastOrdinaryPromptAt != previous.LastOrdinaryPromptAt || responseEndedAt != previous.LastResponseEndedAt)
+                Sessions[index] = previous with { LastOrdinaryPromptAt = lastOrdinaryPromptAt, LastResponseEndedAt = responseEndedAt };
             return true;
         }
-        if (previous is not null && value.Kind != WorkEventKind.Started && value.TurnId.Length > 0 &&
-            previous.TurnId.Length > 0 && value.TurnId != previous.TurnId) return true;
+        if (!sameTurn && value.Kind != WorkEventKind.Started) return true;
         // Uncorrelated Claude terminal hooks cannot safely close a newer generation.
         string turn = value.TurnId.Length > 0 ? value.TurnId :
             value.Kind == WorkEventKind.Started ? value.Id : previous?.TurnId ?? value.Id;
@@ -175,7 +189,7 @@ public sealed class WorkStatusModel : IWorkStatusView
                 (clearsCandidates && n.State == WorkSessionState.StopCandidate ||
                     retracts && n.TurnId == turn && n.State == WorkSessionState.Completed));
         var session = new WorkSession(value.Provider, value.SessionId, turn, state, value.At,
-            value.Order, value.Kind == WorkEventKind.Completed && value.CompletionRetractable, inputPending, lastOrdinaryPromptAt);
+            value.Order, value.Kind == WorkEventKind.Completed && value.CompletionRetractable, inputPending, lastOrdinaryPromptAt, responseEndedAt);
         if (index >= 0) Sessions[index] = session; else Sessions.Add(session);
         if (state is WorkSessionState.Completed or WorkSessionState.Interrupted or WorkSessionState.Failed or WorkSessionState.StopCandidate)
         {
@@ -223,7 +237,8 @@ public sealed class WorkStatusModel : IWorkStatusView
         bool Fresh(WorkSession session) => available &&
             (session.InputPending || now - session.At < TimeSpan.FromMinutes(10));
         bool QuestionPending(WorkSession session) => provider == WorkProvider.CodexDesktop &&
-            PendingQuestions.Any(q => q.SessionId == session.SessionId);
+            PendingQuestions.Any(q => q.SessionId == session.SessionId &&
+                (ResponseEndedAt(session) is not { } endedAt || q.OpenedAt > endedAt));
         WorkNotice[] notices = [.. Notices.Where(n => n.Provider == provider)];
         WorkNotice[] checks = [.. sessions.Where(s => !QuestionPending(s) && (s.State == WorkSessionState.Unknown || !Fresh(s) &&
                 s.State is WorkSessionState.Running or WorkSessionState.Waiting) && !AcknowledgedIds.Contains(CheckId(s)))

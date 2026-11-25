@@ -114,7 +114,7 @@ public sealed class WorkQuestionTests
     }
 
     [Fact]
-    public void AsyncQuestionSurvivesToolsAndStopUntilMatchingAnswer()
+    public void StoppedQuestionKeepsAnswerCorrelationWithoutReportingAWait()
     {
         var model = new WorkStatusModel();
         model.Apply(Hook("UserPromptSubmit", 0)!);
@@ -122,8 +122,9 @@ public sealed class WorkQuestionTests
         model.Apply(Hook("PostToolUse", 2)!);
         model.Apply(Hook("PreToolUse", 2, tool: "exec_command")!);
         model.Apply(Hook("PreModelRequest", 3)!);
-        model.Apply(Hook("Stop", 4)!);
         Assert.Equal(1, model.Summarize(WorkProvider.CodexDesktop, Now.AddHours(1), true).Waiting);
+        model.Apply(Hook("Stop", 4)!);
+        Assert.Equal(0, model.Summarize(WorkProvider.CodexDesktop, Now.AddHours(1), true).Waiting);
         Assert.Equal(0, model.Summarize(WorkProvider.CodexDesktop, Now.AddSeconds(4), true).Running);
         model.Apply(Hook("UserPromptSubmit", 5, prompt: Reply("different"), turn: "newer")!);
         Assert.Single(model.PendingQuestions);
@@ -249,6 +250,25 @@ public sealed class WorkQuestionTests
     }
 
     [Fact]
+    public void LegacyStoppedQuestionStaysHiddenAfterRestartWhileANewerCardCanWait()
+    {
+        var model = new WorkStatusModel();
+        model.Apply(Hook("PreToolUse", 1)!);
+        model.Apply(Hook("PostToolUse", 2)!);
+        // 0.4.4 persisted the stop in the session, without an explicit response boundary.
+        model.Sessions[0] = model.Sessions[0] with { State = WorkSessionState.StopCandidate, At = Now.AddSeconds(3) };
+        model = WorkStatusStore.Copy(model);
+        Assert.Equal(0, model.Summarize(WorkProvider.CodexDesktop, Now.AddHours(1), true).QuestionWaiting);
+        model.Apply(Hook("PreModelRequest", 4)!);
+        model = WorkStatusStore.Copy(model);
+        model.Apply(Hook("PreToolUse", 2, call: "late-old")!);
+        Assert.Equal(0, model.Summarize(WorkProvider.CodexDesktop, Now.AddSeconds(4), true).QuestionWaiting);
+        model.Apply(Hook("PreToolUse", 5, call: "fresh")!);
+        model.Apply(Hook("Stop", 6, turn: "other-turn")!);
+        Assert.Equal(1, model.Summarize(WorkProvider.CodexDesktop, Now.AddHours(1), true).QuestionWaiting);
+    }
+
+    [Fact]
     public void SessionEndClearsOnlyItsPendingQuestions()
     {
         var model = new WorkStatusModel();
@@ -303,7 +323,8 @@ public sealed class WorkQuestionTests
         model.Apply(Hook(boundary, 4)!);
         WorkQuestion remaining = Assert.Single(model.PendingQuestions);
         Assert.Equal(Assert.Single(Hook("PreToolUse", 0, call: "shown")!.QuestionIds!), remaining.Id);
-        Assert.Equal(1, model.Summarize(WorkProvider.CodexDesktop, Now.AddSeconds(4), true).QuestionWaiting);
+        Assert.Equal(boundary == "Stop" ? 0 : 1,
+            model.Summarize(WorkProvider.CodexDesktop, Now.AddSeconds(4), true).QuestionWaiting);
     }
 
     [Fact]
@@ -316,7 +337,7 @@ public sealed class WorkQuestionTests
         model.Apply(Hook("Stop", 2)!);
         Assert.False(model.QuestionResultsObserved);
         Assert.True(Assert.Single(model.PendingQuestions).Unconfirmed);
-        Assert.Equal(1, model.Summarize(WorkProvider.CodexDesktop, Now.AddHours(1), true).QuestionWaiting);
+        Assert.Equal(0, model.Summarize(WorkProvider.CodexDesktop, Now.AddHours(1), true).QuestionWaiting);
     }
 
     [Fact]
