@@ -11,14 +11,17 @@ internal sealed class WorkStatusRuntime : IAsyncDisposable
     private readonly string? _startupProblem;
     private readonly string _root;
     private readonly Func<IReadOnlyList<WorkSession>, DateTimeOffset, IReadOnlyDictionary<string, DateTimeOffset>>? _readClaudeBusySince;
+    private readonly Func<IReadOnlyList<WorkSession>, IReadOnlyDictionary<string, DateTimeOffset>>? _readClaudeIdleSince;
     private WorkStatusViewSnapshot _current = WorkStatusViewSnapshot.Empty;
 
     public WorkStatusRuntime(string root, Action<string, Exception?> diagnostic,
-        Func<IReadOnlyList<WorkSession>, DateTimeOffset, IReadOnlyDictionary<string, DateTimeOffset>>? readClaudeBusySince = null)
+        Func<IReadOnlyList<WorkSession>, DateTimeOffset, IReadOnlyDictionary<string, DateTimeOffset>>? readClaudeBusySince = null,
+        Func<IReadOnlyList<WorkSession>, IReadOnlyDictionary<string, DateTimeOffset>>? readClaudeIdleSince = null)
     {
         _root = root;
         _diagnostic = diagnostic;
         _readClaudeBusySince = readClaudeBusySince;
+        _readClaudeIdleSince = readClaudeIdleSince;
         try { _collector = new(new(root)); _current = _collector.CurrentView; }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
         {
@@ -40,7 +43,7 @@ internal sealed class WorkStatusRuntime : IAsyncDisposable
             (_current, ClaudeBusySince) = await Task.Run(() =>
             {
                 DateTimeOffset now = DateTimeOffset.UtcNow;
-                WorkStatusViewSnapshot snapshot = _collector.PollView(now);
+                WorkStatusViewSnapshot snapshot = _collector.PollView(now, observeClaude ? _readClaudeIdleSince : null);
                 return (snapshot, observeClaude ? _readClaudeBusySince?.Invoke(snapshot.Model.Sessions, now) : null);
             }, cancellationToken).ConfigureAwait(false);
             if (_current.Problem is { } reason)

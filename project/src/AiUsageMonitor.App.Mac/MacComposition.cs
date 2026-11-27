@@ -26,6 +26,8 @@ internal static class MacComposition
         {
             AppPaths = paths,
             WorkStatusOnly = workStatusOnly,
+            ReadClaudeIdleSince = workStatusOnly ? null : new AiUsageMonitor.WorkStatus.ClaudeSessionStatus(
+                paths.UserHomeDirectory, Environment.GetEnvironmentVariable("CLAUDE_CONFIG_DIR")).ReadIdleSince,
             UserProfile = paths.UserHomeDirectory,
             InheritedCodexHome = workStatusOnly ? null : Environment.GetEnvironmentVariable("CODEX_HOME"),
             Startup = workStatusOnly ? new AiUsageMonitor.Platform.NoStartupService() : new LaunchAgentStartupService(

@@ -77,6 +77,8 @@ internal static class WindowsComposition
             UserProfile = testRoot ?? paths.UserHomeDirectory,
             ReadClaudeBusySince = testRoot is null
                 ? new ClaudeDesktopActivity(paths.UserHomeDirectory, Environment.GetEnvironmentVariable("CLAUDE_CONFIG_DIR")).ReadBusySince : null,
+            ReadClaudeIdleSince = testRoot is null
+                ? new AiUsageMonitor.WorkStatus.ClaudeSessionStatus(paths.UserHomeDirectory, Environment.GetEnvironmentVariable("CLAUDE_CONFIG_DIR")).ReadIdleSince : null,
             InheritedCodexHome = testRoot is null ? Environment.GetEnvironmentVariable("CODEX_HOME") : null,
             Diagnostic = diagnostics.Write,
             Startup = testRoot is null ? new WindowsStartupService() : new AiUsageMonitor.Platform.NoStartupService(),

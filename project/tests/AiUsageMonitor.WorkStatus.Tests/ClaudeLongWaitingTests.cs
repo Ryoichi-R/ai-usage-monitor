@@ -146,4 +146,90 @@ public sealed class ClaudeLongWaitingTests
         Assert.Throws<IOException>(() => store.Save(model));
         Assert.False(Directory.Exists(store.Root));
     }
+
+    private static string QuestionSession => HookNormalizer.Digest("synthetic-long-question");
+
+    [Fact]
+    public void IdleReportedAfterTheQuestionClosesTheWaitAsInterrupted()
+    {
+        // The user interrupted the turn with the card open: Claude Code runs no hook, only its session status turns idle.
+        var model = Waiting();
+        string[] hookIds = [.. model.ProcessedIds];
+        Assert.True(model.RetireAbandonedClaudeQuestions(
+            new Dictionary<string, DateTimeOffset> { [QuestionSession] = Now.AddMinutes(15) }, Now.AddMinutes(16)));
+
+        WorkSession session = Assert.Single(model.Sessions);
+        Assert.Equal(WorkSessionState.Interrupted, session.State);
+        Assert.False(session.InputPending);
+        Assert.Equal(HookNormalizer.Digest("turn"), session.TurnId);
+        Assert.Equal(hookIds.Order(), model.ProcessedIds.Order());
+        var summary = model.Summarize(WorkProvider.ClaudeCode, Now.AddHours(7), true);
+        Assert.Equal(0, summary.Waiting);
+        Assert.Equal(0, summary.Running);
+        Assert.Equal(0, summary.Unknown);
+        Assert.Equal(1, summary.Interrupted);
+        Assert.False(model.RetireAbandonedClaudeQuestions(
+            new Dictionary<string, DateTimeOffset> { [QuestionSession] = Now.AddMinutes(20) }, Now.AddMinutes(21)));
+
+        model.Apply(Hook("UserPromptSubmit", 1800, turn: "next"));
+        Assert.Equal(1, model.Summarize(WorkProvider.ClaudeCode, Now.AddMinutes(31), true).Running);
+    }
+
+    [Theory]
+    [InlineData(-60, 120)]
+    [InlineData(1, 0)]
+    [InlineData(600, 480)]
+    public void IdleReportedBeforeTheQuestionOrFromTheFutureKeepsTheWait(int idleSeconds, int nowSeconds)
+    {
+        var model = Waiting();
+        Assert.False(model.RetireAbandonedClaudeQuestions(
+            new Dictionary<string, DateTimeOffset> { [QuestionSession] = Now.AddSeconds(idleSeconds) }, Now.AddSeconds(nowSeconds)));
+        Assert.Equal(1, model.Summarize(WorkProvider.ClaudeCode, Now.AddHours(12), true).Waiting);
+    }
+
+    [Fact]
+    public void IdleDoesNotCloseAPermissionWaitOrAnotherSession()
+    {
+        var model = new WorkStatusModel();
+        model.Apply(Hook("UserPromptSubmit", 0));
+        model.Apply(Hook("PermissionRequest", 1));
+        var question = Waiting();
+        var idle = new Dictionary<string, DateTimeOffset>
+        {
+            [QuestionSession] = Now.AddMinutes(1),
+        };
+        Assert.False(model.RetireAbandonedClaudeQuestions(idle, Now.AddMinutes(2)));
+        Assert.Equal(WorkSessionState.Waiting, Assert.Single(model.Sessions).State);
+        Assert.False(question.RetireAbandonedClaudeQuestions(
+            new Dictionary<string, DateTimeOffset> { [HookNormalizer.Digest("other")] = Now.AddMinutes(1) }, Now.AddMinutes(2)));
+        Assert.Equal(1, question.Summarize(WorkProvider.ClaudeCode, Now.AddHours(1), true).Waiting);
+    }
+
+    [Fact]
+    public void CollectorPersistsTheInterruptionAndReadsStatusOnlyWhileAQuestionIsOpen()
+    {
+        string parent = Environment.GetEnvironmentVariable("AI_USAGE_MONITOR_TEST_ARTIFACTS_ROOT") ?? AppContext.BaseDirectory;
+        string root = Path.Combine(parent, "long-wait-abandoned", Guid.NewGuid().ToString("N"));
+        var collector = new WorkStatusCollector(new(root));
+        int reads = 0;
+        IReadOnlyDictionary<string, DateTimeOffset> Read(IReadOnlyList<WorkSession> sessions)
+        {
+            reads++;
+            Assert.Contains(sessions, WorkStatusModel.IsClaudeQuestionWait);
+            return new Dictionary<string, DateTimeOffset> { [QuestionSession] = Now.AddMinutes(15) };
+        }
+
+        collector.PollView(Now, Read);
+        Assert.Equal(0, reads);
+        WorkStatusCollector.WriteEvent(root, Hook("UserPromptSubmit", 0));
+        WorkStatusCollector.WriteEvent(root, Hook("PreToolUse", 1));
+        var view = collector.PollView(Now.AddMinutes(16), Read);
+        Assert.Equal(1, reads);
+        Assert.Equal(0, view.Model.Summarize(WorkProvider.ClaudeCode, Now.AddMinutes(16), true).Waiting);
+
+        collector.PollView(Now.AddMinutes(17), Read);
+        Assert.Equal(1, reads);
+        var restarted = new WorkStatusCollector(new(root)).Current.Model;
+        Assert.Equal(WorkSessionState.Interrupted, Assert.Single(restarted.Sessions).State);
+    }
 }

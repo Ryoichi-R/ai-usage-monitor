@@ -200,6 +200,32 @@ public sealed class WorkStatusModel : IWorkStatusView
         return true;
     }
 
+    public static bool IsClaudeQuestionWait(WorkSession session) =>
+        session is { Provider: WorkProvider.ClaudeCode, State: WorkSessionState.Waiting, InputPending: true };
+
+    // Claude Code runs no hook when the user interrupts a turn while an AskUserQuestion card is open, so the
+    // explicit wait would never clear. Its session status file reports idle once that turn has ended (it reports
+    // waiting while the card is open and busy after an answer). An idle report newer than the wait closes it as
+    // interrupted. Older reports, reports from the future and other waits are left unchanged.
+    public bool RetireAbandonedClaudeQuestions(IReadOnlyDictionary<string, DateTimeOffset> idleSince, DateTimeOffset now)
+    {
+        ArgumentNullException.ThrowIfNull(idleSince);
+        bool changed = false;
+        foreach (WorkSession session in Sessions.Where(IsClaudeQuestionWait).ToArray())
+        {
+            if (!idleSince.TryGetValue(session.SessionId, out var idleAt) || idleAt <= session.At || idleAt > now.AddMinutes(1))
+                continue;
+            DateTimeOffset at = idleAt.ToUniversalTime();
+            var value = new WorkStatusEvent(1, Guid.NewGuid().ToString("N"), WorkProvider.ClaudeCode, session.SessionId,
+                session.TurnId, WorkEventKind.Interrupted, at, true, at.UtcTicks);
+            if (!Apply(value)) continue;
+            // No spool file carries this ID; the session order already prevents applying it again.
+            ProcessedIds.Remove(value.Id);
+            changed = true;
+        }
+        return changed;
+    }
+
     private void RetireQuestions(string sessionId, DateTimeOffset? before = null, bool unconfirmedOnly = false)
     {
         if (!unconfirmedOnly)

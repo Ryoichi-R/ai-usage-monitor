@@ -53,7 +53,8 @@ public sealed class WorkStatusCollector
 
     public WorkStatusSnapshot Poll(DateTimeOffset now) => CopySnapshot(PollView(now));
 
-    public WorkStatusViewSnapshot PollView(DateTimeOffset now)
+    public WorkStatusViewSnapshot PollView(DateTimeOffset now,
+        Func<IReadOnlyList<WorkSession>, IReadOnlyDictionary<string, DateTimeOffset>>? readClaudeIdleSince = null)
     {
         string events = WorkStatusPaths.Inside(_store.Root, Path.Combine(_store.Root, "events"));
         HashSet<string> paths = Directory.Exists(events)
@@ -100,6 +101,17 @@ public sealed class WorkStatusCollector
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException)
             { _retryAfter[path] = now.AddSeconds(30); problem = "WORK_STATUS_EVENT_UNREADABLE"; }
+        }
+        // Read Claude's session status only while a question wait could have been abandoned.
+        WorkStatusModel latest = candidate ?? _view.Model;
+        if (readClaudeIdleSince is not null && latest.Sessions.Exists(WorkStatusModel.IsClaudeQuestionWait))
+        {
+            IReadOnlyDictionary<string, DateTimeOffset> idle = readClaudeIdleSince(latest.Sessions.AsReadOnly());
+            if (idle.Count > 0)
+            {
+                WorkStatusModel next = candidate ?? WorkStatusStore.Copy(_view.Model);
+                if (next.RetireAbandonedClaudeQuestions(idle, now)) candidate = next;
+            }
         }
         // Commit state and deduplication before deleting any processed spool file.
         if (candidate is not null)

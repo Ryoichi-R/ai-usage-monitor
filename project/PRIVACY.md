@@ -31,7 +31,7 @@ macOS版も、上記と同じく認証情報・使用率・生画面・account�
 
 設定を有効にし、projectごとの公式hooksを導入した場合だけ、作業開始・入力待ち・停止候補等の最小metadataをWorkStatus/state.jsonとevents/へ保存する。session/turnはhash化し、通知IDと確認状態・受信時刻・順序・providerを保持する。本文、応答、ツール引数は保存せず、transcript、認証ファイル、session JSONLは読まない。hookのstdinは最大4MiBの一時メモリで受け、必要な項目以外を捨てる。
 
-WindowsではClaudeの作業状態表示が有効な場合、終了フックを受信済みのセッションの再開を検知するため、Claudeの設定ディレクトリの `sessions/<PID>.json` を読む。ID・状態・時刻・起動種別・PIDだけを判定に使い、補助判定の結果は画面表示にだけ反映する。
+WindowsではClaudeの作業状態表示が有効な場合、終了フックを受信済みのセッションの再開を検知するため、Claudeの設定ディレクトリの `sessions/<PID>.json` を読む。ID・状態・時刻・起動種別・PIDだけを判定に使い、補助判定の結果は画面表示にだけ反映する。WindowsとMacでは、Claude Codeの質問カードを開いたまま中断されたturnを検知するため、AskUserQuestionによる入力待ちがある間だけ同じ`sessions/<PID>.json`を読み、同じ項目だけを使って、そのsessionを中断として作業状態へ保存する。名前・path・会話は読み取り結果に含めず、保存もしない。
 
 Codexの質問カードについては、同じhook入力のtool名・call ID・質問数、およびUserPromptSubmitの構造化回答envelope内のquestionItemIdだけを抽出する。未回答/回答済みの対応付けに使うIDはhash化し、質問文・選択肢・回答内容・通常のprompt本文を保存しない。stdinのJSON全体を一時メモリで解析するが、会話履歴やtranscriptを追加で読み取らない。
 

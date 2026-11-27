@@ -102,7 +102,8 @@ public sealed class WidgetHost : IAsyncDisposable
             ShowClaude = _settings.ShowClaudeUsage,
         };
         ConfigureCodexViewModels();
-        _workRuntime = new(_services.AppPaths.WorkStatusDirectory, _services.Diagnostic, _services.ReadClaudeBusySince);
+        _workRuntime = new(_services.AppPaths.WorkStatusDirectory, _services.Diagnostic, _services.ReadClaudeBusySince,
+            _services.ReadClaudeIdleSince);
         foreach (WorkStatusRowViewModel row in _viewModel.WorkStatus.Rows)
             row.AcknowledgeRequested += ids => _ = AcknowledgeWorkStatusAsync(ids);
         UpdateWorkStatus();
