@@ -147,7 +147,7 @@ $dispatcherSource = Get-Content -LiteralPath $dispatcherPath -Raw
 Assert-Contract (
     $launcherSource.Contains('"%~dp0project\rebuild-ai-usage-monitor.bat"', [StringComparison]::Ordinal)
 ) 'The launcher must delegate relative to %~dp0.'
-Assert-Contract (-not ($launcherSource -match '(?i)\b[A-Z]:\\|\\Users\\|\\drive\\coding\\')) (
+Assert-Contract (-not ($launcherSource -match '(?i)\b[A-Z]:\\|\\Users\\')) (
     'The launcher must not contain a machine-specific absolute path.'
 )
 foreach ($architecture in 'x64', 'arm64') {

@@ -14,7 +14,7 @@
 
 ## 自動検証
 
-プロジェクトルート `C:\coding\ai-usage-monitor\project` で以下を実行した。
+プロジェクトルート `project/` で以下を実行した。
 
 ```powershell
 pwsh -NoProfile -File .\scripts\format.ps1 -Check

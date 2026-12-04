@@ -1,6 +1,6 @@
 # macOS実機受入記録（2026-09-27）
 
-Mac Studio（Apple Silicon）、macOS 27.0（build 26A428）。対象は未コミットの作業ツリー（HEAD `3c665c5`＋同日の是正）から生成した`artifacts/macos-20260927T125756Z/AI Usage Monitor.app`を`~/Applications`へ複製したもの（arm64、ad-hoc署名）。Claude CLI 2.1.274（native installer）、Codex CLIは`ChatGPT.app`同梱版。項目ごとの手順と結果は[チェックリスト](ai-usage-monitor-macos-acceptance-checklist.md)を正とする。アカウント名、使用率の実値、reset時刻、スクリーンショットは記録しない。
+Mac Studio（Apple Silicon）、macOS 27.0（build 26A428）。対象は未コミットの作業ツリー（公開前の開発履歴上のHEAD＋同日の是正。HEADのIDは公開履歴では参照できないため省略）から生成した`artifacts/macos-20260927T125756Z/AI Usage Monitor.app`を`~/Applications`へ複製したもの（arm64、ad-hoc署名）。Claude CLI 2.1.274（native installer）、Codex CLIは`ChatGPT.app`同梱版。項目ごとの手順と結果は[チェックリスト](ai-usage-monitor-macos-acceptance-checklist.md)を正とする。アカウント名、使用率の実値、reset時刻、スクリーンショットは記録しない。
 
 ## 結果
 

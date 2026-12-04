@@ -17,7 +17,7 @@
 
 ## 自動検証
 
-基準commit: `29b079f75f58a6ee29ce11d2d70ac0a3d454b37a`。以下は未コミットの修正を含む候補の結果。コマンドの実行位置は`project/`。
+基準commit: 公開前の開発履歴上のコミット（公開履歴では参照できないためIDは省略）。以下は未コミットの修正を含む候補の結果。コマンドの実行位置は`project/`。
 
 | 検証 | 結果 |
 | --- | --- |
@@ -62,7 +62,7 @@ computer-useは候補ウィンドウを操作対象として取得できなか�
 
 ## x64実機での受入（2026-09-28〜29、Windows 11 Home 10.0.26200、X64）
 
-計画Phase 2の完了条件（D15）について、稼働中のWPF版と比べる実機受入を行った。手順と項目別の結果は[Windows Avalonia実機受入チェックリスト](ai-usage-monitor-windows-avalonia-acceptance-checklist.md)を正とする。実アカウントの利用値・アカウント名・スクリーンショットは記録していない。上記「最前面表示の修正」と`clickthrough-fix-2026-09-28.md`の修正（`ca35396`、ARM64機で検証）を含むbuildを、このx64機で初めて実行した。
+計画Phase 2の完了条件（D15）について、稼働中のWPF版と比べる実機受入を行った。手順と項目別の結果は[Windows Avalonia実機受入チェックリスト](ai-usage-monitor-windows-avalonia-acceptance-checklist.md)を正とする。実アカウントの利用値・アカウント名・スクリーンショットは記録していない。上記「最前面表示の修正」と`clickthrough-fix-2026-09-28.md`の修正（以下「最前面・クリック透過修正」。公開前の開発履歴上のコミットで、ARM64機で検証）を含むbuildを、このx64機で初めて実行した。
 
 ### 状態
 
@@ -73,7 +73,7 @@ computer-useは候補ウィンドウを操作対象として取得できなか�
 
 ### 作業開始時の状態
 
-- ai-usage-monitor `0c47459`、workspace-control `80e560a`。両repoとも未コミット変更なし、`git pull --ff-only`はAlready up to date。
+- 作業開始時、作業ツリーに未コミット変更はなく、リモートと一致していた（`git pull --ff-only`はAlready up to date）。
 - 稼働版はWPF（`<導入先>\AiUsageMonitorBuilds\ai-usage-monitor-win-x64`、EXE SHA-256 `E59EE496…A228`、P1-W最終build）。process中の`wpfgfx_cor3.dll`で確認した。
 - 事前に稼働版フォルダー、共有rollback backup（`%LOCALAPPDATA%\AiUsageMonitorBackups\_backup-ai-usage-monitor-win-x64`、稼働版と同一hash）、`settings.json`、自動起動のRun値をリポジトリ外へ複製し、全fileのSHA-256一致を確認した。
 
@@ -99,11 +99,11 @@ computer-useは候補ウィンドウを操作対象として取得できなか�
 | 配布物にSkiaSharp／HarfBuzzSharpのnative `.pdb`（計約105MB）が入っていた。`DebugType=None`はmanagedのsymbolにしか効かない | 利用者の判断で除外。`App.Windows.csproj`でpublish対象から`.pdb`を外し、rebuildはstagingに`.pdb`があれば失敗する。build contractで両方を検査。配布物は約235MB→約130MB |
 | 3-5: 常駐アイコンのダブルクリックで何も起きない（WPF版は設定画面を開く） | Avalonia 12.1.2のWindows実装（`TrayIconImpl`）は左ボタンを離すたび（`WM_LBUTTONUP`）に`Clicked`を出し、ダブルクリックを区別しない。OSのダブルクリック間隔（`PlatformSettings.GetDoubleTapTime`）内の2回目のクリックで設定画面を開く`TrayDoubleClickDetector`を追加し、`WidgetHostServices.OpenSettingsOnTrayDoubleClick`でWindows hostだけ有効にした（macOSのメニューバーは挙動を変えない）。build3で利用者がOKを確認 |
 | 2-5: 「クリック透過OFFでもドラッグできず、ON/OFFを繰り返すと一時的に直るがすぐ透過する」との報告 | 確認時点で該当processは終了していた。再起動したbuild3で約3分間、保存設定・`WS_EX_TRANSPARENT`・中心点の`WM_NCHITTEST`・その点の最前面ウィンドウを記録したが、設定とnative状態は常に一致し再現しなかった。利用者もその後の操作で問題なしと確認。原因は未特定のため、稼働版切替後も観察する |
-| PRIVACY.mdにWindowsの診断ログ（`ca35396`で追加）の記載がない | 保存先、記録する内容（理由コードと例外の型名・HRESULTだけ）、256 KiBでの退避を追記 |
+| PRIVACY.mdにWindowsの診断ログ（最前面・クリック透過修正で追加）の記載がない | 保存先、記録する内容（理由コードと例外の型名・HRESULTだけ）、256 KiBでの退避を追記 |
 
 ### 診断出力（依頼手順6）の判断
 
-依頼時点では「Windows hostは`WidgetHostServices.Diagnostic`を設定していない」との前提だったが、`ca35396`で`WindowsDiagnosticLog`（`%LOCALAPPDATA%\CodexUsageMonitor\diagnostics.log`）が実装済みだった。理由コードと例外の型名・HRESULTだけを書き、例外message・stack trace・画面・利用値は書かない（codeは英数字と`-_:`以外を拒否、256 KiBで1世代退避）。受入中は`claude-status:Available:-`、`claude-status:Waiting:STATUSLINE_WAITING`、`claude-status:NotInstalled:ACTIVE_SOURCE_NOT_CLI_SCREEN`が記録され、原因の切り分けに使えた。**追加の診断出力は不要**と判断した。起動失敗時の理由コード`startup-failure`だけ、Mac版と同じく`WindowsProductLifecycle`から出すようにした。
+依頼時点では「Windows hostは`WidgetHostServices.Diagnostic`を設定していない」との前提だったが、最前面・クリック透過修正で`WindowsDiagnosticLog`（`%LOCALAPPDATA%\CodexUsageMonitor\diagnostics.log`）が実装済みだった。理由コードと例外の型名・HRESULTだけを書き、例外message・stack trace・画面・利用値は書かない（codeは英数字と`-_:`以外を拒否、256 KiBで1世代退避）。受入中は`claude-status:Available:-`、`claude-status:Waiting:STATUSLINE_WAITING`、`claude-status:NotInstalled:ACTIVE_SOURCE_NOT_CLI_SCREEN`が記録され、原因の切り分けに使えた。**追加の診断出力は不要**と判断した。起動失敗時の理由コード`startup-failure`だけ、Mac版と同じく`WindowsProductLifecycle`から出すようにした。
 
 ### 利用者の承認のうえでClaude Codeが行った確認
 

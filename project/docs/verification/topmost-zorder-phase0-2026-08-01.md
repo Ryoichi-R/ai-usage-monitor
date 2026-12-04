@@ -1,7 +1,7 @@
 # TopMost Z-order Phase 0 verification
 
 実施日: 2026-08-01（Asia/Tokyo）  
-対象: `C:\coding\ai-usage-monitor\project`  
+対象: `project/`  
 テスト: `TopmostFlagProbeTests.OwnedModalProbeRecordsTheAdoptedNoOwnerZOrderContract`
 
 ## Candidate flags

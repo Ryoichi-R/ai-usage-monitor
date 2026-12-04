@@ -2,7 +2,7 @@
 
 検証日: 2026-08-01（Asia/Tokyo）
 
-対象: `C:\coding\ai-usage-monitor\project`
+対象: `project/`
 
 ## 実装概要
 

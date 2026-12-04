@@ -11,8 +11,8 @@
 
 | 確認 | 結果 |
 | --- | --- |
-| 作業開始時に両repoの未コミット変更なし、`git pull --ff-only`は Already up to date（ai-usage-monitor `0c47459`、workspace-control `80e560a`） | OK |
-| 実行機: Windows 11 Home 10.0.26200、OS / process architectureともX64。`ca35396`（最前面・クリック透過修正）はARM64機で検証されたもので、この機では未検証 | OK（記録のみ） |
+| 作業開始時、作業ツリーに未コミット変更はなく、リモートと一致していた（`git pull --ff-only`は Already up to date） | OK |
+| 実行機: Windows 11 Home 10.0.26200、OS / process architectureともX64。最前面・クリック透過修正（公開前の開発履歴上のコミット）はARM64機で検証されたもので、この機では未検証 | OK（記録のみ） |
 | 稼働版はWPF（`wpfgfx_cor3.dll`をロード）。自動起動`HKCU\...\Run\CodexUsageMonitor`は稼働版EXEを指す | OK |
 | 事前バックアップ: 稼働版フォルダー、共有rollback backup（`%LOCALAPPDATA%\AiUsageMonitorBackups\_backup-ai-usage-monitor-win-x64`、稼働版と同一hash）、`%LOCALAPPDATA%\CodexUsageMonitor\settings.json`（と`.bak`）、Run値を`<試験フォルダー>\backup\`へ複製し、全fileのSHA-256一致を確認（`backup-manifest.tsv`） | OK |
 | 試験build: `build2`（`...\build2\AiUsageMonitorBuilds\ai-usage-monitor-win-x64\AiUsageMonitor.App.exe`、SHA-256 `5D945ABA3760E6628D3AC1AE93A9FCB8A25D7EEDC638D5D1DBA8D5A75A1609AA`）で1〜3を実施し、3-5のNG修正後に`build3`（同`...\build3\...`、SHA-256 `06BFD1320356F0EAEF7BEF49A10631D053AE877E333C9E93DA6935781B391B6B`）を作成。いずれも`rebuild-ai-usage-monitor.ps1 -Runtime win-x64 -OutputRoot <試験フォルダー>\<build>`がexit 0、PE Machine 0x8664、`licenses\`に原文9件（sourceとhash一致）、`.pdb`なし、共有rollback backupは変更なし。`build1`は`.pdb`除外前の中間buildで受入に使わない。build2とbuild3の差は常駐アイコンのダブルクリック処理（3-5）だけ | OK |
@@ -40,10 +40,10 @@
 | 2-3 | 表示倍率を75% / 150% / 200%へ変えて保存し、文字の切れ、縁のfade高さ、四隅配置の位置がWPF版と同じ（計画Phase 2の既知の意図的な差: 情報領域の高さを倍率適用後の高さで測る。100%以外で差が出ないかを見る） | 利用者 || OK（build2、2026-09-29 利用者確認） |
 | 2-4 | 「四隅・余白を使用」: 基準位置（四隅）と水平・垂直余白の変更が反映される。「既定の右上へ戻す」 | 利用者 || OK（build2、2026-09-29 利用者確認） |
 | 2-5 | 「自由配置」: クリック透過OFFでウィジェットをドラッグでき、離した位置が保存される（終了→起動で同じ位置） | 利用者 | OK（build3、2026-09-29 利用者確認。位置の保存・復元OK）。当初「クリック透過OFFでもドラッグできず、ON/OFFを繰り返すと一時的に直るがすぐ透過する」との報告があった。確認時点でそのprocessは終了しており原因は未特定。再起動したbuild3で約3分間、保存設定`ClickThrough`・`WS_EX_TRANSPARENT`・中心点の`WM_NCHITTEST`・その点の最前面ウィンドウを0.3秒ごとに記録し、OFF時は常にHTCLIENTかつ自ウィンドウ、ON時は背後へ通過で、設定とnative状態は常に一致し再現しなかった。稼働版切替後も観察を続ける |
-| 2-6 | 「常に手前に表示」ON: 一度OFF→ONにした直後から前面に出る。Codex等の通常ウィンドウを重ねて数分操作しても隠れたままにならない。前面復帰で入力フォーカスを奪わない（`ca35396`の修正対象） | 利用者 | OK（build3、2026-09-29 利用者確認） |
+| 2-6 | 「常に手前に表示」ON: 一度OFF→ONにした直後から前面に出る。Codex等の通常ウィンドウを重ねて数分操作しても隠れたままにならない。前面復帰で入力フォーカスを奪わない（最前面・クリック透過修正の対象） | 利用者 | OK（build3、2026-09-29 利用者確認） |
 | 2-7 | 「常に手前に表示」OFF: 通常ウィンドウとして他のウィンドウの後ろに回り、最前面へ強制復帰しない | 利用者 | OK（build3、2026-09-29 利用者確認。記録上も常に手前OFF時にTOPMOSTが外れた） |
 | 2-8 | 背景を表示＋「他のウィンドウと重なる部分では背景だけ隠す」: 常に手前のとき、文字は前面に残り背景だけが通常ウィンドウの後ろへ分離する | 利用者 | OK（build3、2026-09-29 利用者確認） |
-| 2-9 | 「クリックを透過する」ON: ウィジェット上のクリックが背後のアプリへ届く。OFF: ドラッグ・操作が戻る。再ON、背景の不透明度変更、表示／非表示の後も描画と透過が保たれる（`ca35396`の修正対象） | 利用者 | OK（build3、2026-09-29 利用者確認。監視記録でもON/OFFとnative状態が一致） |
+| 2-9 | 「クリックを透過する」ON: ウィジェット上のクリックが背後のアプリへ届く。OFF: ドラッグ・操作が戻る。再ON、背景の不透明度変更、表示／非表示の後も描画と透過が保たれる（最前面・クリック透過修正の対象） | 利用者 | OK（build3、2026-09-29 利用者確認。監視記録でもON/OFFとnative状態が一致） |
 
 ## 3. トレイ操作
 
