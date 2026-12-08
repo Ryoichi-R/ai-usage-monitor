@@ -12,30 +12,23 @@ public sealed class FileSystemSettingsStore(string path) : IDisposable
 
     public async Task<AppSettings> LoadAsync(CancellationToken cancellationToken = default)
     {
-        if (!File.Exists(Path)) return new AppSettings();
         try
         {
             return await ReadAsync(Path, cancellationToken).ConfigureAwait(false);
         }
-        catch (Exception exception) when (
-            exception is JsonException or IOException or UnauthorizedAccessException)
+        catch (FileNotFoundException) { return new AppSettings(); }
+        catch (DirectoryNotFoundException) { return new AppSettings(); }
+        catch (JsonException)
         {
-            if (File.Exists(Path + ".bak"))
+            try
             {
-                try
-                {
-                    return await ReadAsync(Path + ".bak", cancellationToken).ConfigureAwait(false);
-                }
-                catch (Exception backupException) when (
-                    backupException is JsonException or IOException or UnauthorizedAccessException)
-                {
-                }
+                return await ReadAsync(Path + ".bak", cancellationToken).ConfigureAwait(false);
             }
-            // 本体・バックアップの双方が読めない場合でも起動を継続できるよう既定値へ
-            // fallbackする。ここで例外を伝播すると呼び出し元（App.OnStartup）を
-            // クラッシュさせかねない。
-            TryArchiveCorrupted();
-            return new AppSettings();
+            catch (Exception error) when (error is JsonException or FileNotFoundException or DirectoryNotFoundException)
+            {
+                TryArchiveCorrupted();
+                return new AppSettings();
+            }
         }
     }
 
@@ -92,11 +85,22 @@ public sealed class FileSystemSettingsStore(string path) : IDisposable
 
     private static async Task<AppSettings> ReadAsync(string path, CancellationToken cancellationToken)
     {
-        FileStream stream = File.OpenRead(path);
-        await using (stream.ConfigureAwait(false))
+        for (int attempt = 0; ; attempt++)
         {
-            return (await JsonSerializer.DeserializeAsync<AppSettings>(stream, JsonOptions, cancellationToken).ConfigureAwait(false)
-                ?? new AppSettings()).Normalized();
+            try
+            {
+                await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+                return (await JsonSerializer.DeserializeAsync<AppSettings>(stream, JsonOptions, cancellationToken).ConfigureAwait(false)
+                    ?? new AppSettings()).Normalized();
+            }
+            catch (IOException error) when (attempt < 20 && IsSharingViolation(error))
+            {
+                await Task.Delay(50, cancellationToken).ConfigureAwait(false);
+            }
         }
     }
+
+    private static bool IsSharingViolation(IOException error) => OperatingSystem.IsWindows()
+        ? (error.HResult & 0xffff) is 32 or 33
+        : (error.HResult & 0xffff) is 11 or 35;
 }

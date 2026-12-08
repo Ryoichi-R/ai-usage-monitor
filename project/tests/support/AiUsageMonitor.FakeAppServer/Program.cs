@@ -5,6 +5,8 @@ if (args.Length != 1 || args[0] != "app-server")
 
 string? codexHome = Environment.GetEnvironmentVariable("CODEX_HOME");
 bool accountB = codexHome?.EndsWith("account-b", StringComparison.OrdinalIgnoreCase) == true;
+bool notificationSwitch = codexHome?.Contains("notification-switch", StringComparison.Ordinal) == true;
+string? switchMarker = notificationSwitch ? Path.Combine(codexHome!, "switch-identity") : null;
 bool duplicateIdentity = codexHome?.Contains(
     "duplicate-identity",
     StringComparison.OrdinalIgnoreCase) == true;
@@ -76,6 +78,7 @@ while (await Console.In.ReadLineAsync() is { } line)
             return 3;
         bool currentSignedOut = signedOut ||
             (signedOutAfterSuccess && accountReadCount == 2);
+        if (notificationSwitch && accountB && File.Exists(switchMarker)) email = "account-a@example.test";
         object result = method switch
         {
             "account/read" => new
@@ -113,10 +116,16 @@ while (await Console.In.ReadLineAsync() is { } line)
             },
             _ => new { },
         };
+        bool sendSwitchNotification = notificationSwitch && accountB && !File.Exists(switchMarker);
         await Console.Out.WriteLineAsync(
             JsonSerializer.Serialize(new { jsonrpc = "2.0", id = id.GetInt64(), result }));
-        if (method == "account/rateLimits/read")
+        if (method == "account/rateLimits/read" && (!notificationSwitch || sendSwitchNotification))
         {
+            if (notificationSwitch)
+            {
+                await Console.Out.FlushAsync();
+                while (!File.Exists(switchMarker)) await Task.Delay(10);
+            }
             await Console.Out.WriteLineAsync(
                 JsonSerializer.Serialize(new
                 {

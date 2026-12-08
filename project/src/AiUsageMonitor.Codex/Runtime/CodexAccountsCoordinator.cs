@@ -478,6 +478,7 @@ public sealed class CodexAccountsCoordinator : IAsyncDisposable
         IEnumerable<PendingSnapshot> pendingResults,
         CancellationToken cancellationToken)
     {
+        var toDispose = new List<AccountRuntime>();
         await _resultGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
@@ -492,7 +493,6 @@ public sealed class CodexAccountsCoordinator : IAsyncDisposable
                     duplicateIds.Add(runtime.Account.Id);
             }
 
-            var toDispose = new List<AccountRuntime>();
             foreach (string duplicateId in duplicateIds)
             {
                 if (!_runtimes.TryRemove(duplicateId, out AccountRuntime? duplicate))
@@ -512,13 +512,12 @@ public sealed class CodexAccountsCoordinator : IAsyncDisposable
                     IsCurrent(result.Runtime))
                     Publish(result.Runtime.Account, result.Snapshot);
             }
-
-            await Task.WhenAll(toDispose.Select(runtime => runtime.DisposeAsync().AsTask()))
-                .ConfigureAwait(false);
         }
         finally
         {
             _resultGate.Release();
+            await Task.WhenAll(toDispose.Select(runtime => runtime.DisposeAfterRefreshAsync(cancellationToken).AsTask()))
+                .ConfigureAwait(false);
         }
     }
 
@@ -909,7 +908,9 @@ public sealed class CodexAccountsCoordinator : IAsyncDisposable
             }
         }
 
-        public async ValueTask DisposeAsync()
+        public ValueTask DisposeAsync() => DisposeAfterRefreshAsync(CancellationToken.None);
+
+        public async ValueTask DisposeAfterRefreshAsync(CancellationToken callerToken)
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0)
                 return;
@@ -918,7 +919,9 @@ public sealed class CodexAccountsCoordinator : IAsyncDisposable
             lock (_notificationSync)
             {
                 _notificationCts?.Cancel();
-                notificationTask = _notificationTask;
+                // A notification can discover that its own account is a duplicate.
+                // Its read has finished; only other notification tasks need joining.
+                notificationTask = _notificationCts?.Token == callerToken ? Task.CompletedTask : _notificationTask;
             }
             try
             {
@@ -940,7 +943,7 @@ public sealed class CodexAccountsCoordinator : IAsyncDisposable
             // ObjectDisposedExceptionでfaultし、periodic pollingのループごと停止する。
             // 直前のClient.DisposeAsync()でRPCは速やかに終端するため、ここでの待機は
             // 実質的に「finally完了待ち」程度で済む。
-            await Gate.WaitAsync().ConfigureAwait(false);
+            await Gate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
             Gate.Dispose();
         }
     }

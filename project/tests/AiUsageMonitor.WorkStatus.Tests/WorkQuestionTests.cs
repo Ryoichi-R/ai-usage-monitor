@@ -31,6 +31,28 @@ public sealed class WorkQuestionTests
                 question = "PRIVATE_QUESTION", answer = "PRIVATE_ANSWER" } }) + "\n</send_user_message_question_reply>";
 
     [Fact]
+    public void SessionEndRejectsDelayedQuestionsAfterReloadAndKeepsNewerCards()
+    {
+        var model = new WorkStatusModel();
+        model.Apply(Hook("UserPromptSubmit", 0)!);
+        model.Apply(Hook("SessionEnd", 3)!);
+        model = WorkStatusStore.Copy(model);
+        model.Apply(Hook("PostToolUse", 2)!);
+        model.Apply(Hook("PreToolUse", 1)!);
+        Assert.Equal(WorkSessionState.Idle, Assert.Single(model.Sessions).State);
+        Assert.Equal(0, model.Summarize(WorkProvider.CodexDesktop, Now.AddMinutes(11), true).QuestionWaiting);
+        Assert.Empty(model.EarlyConfirmations);
+        Assert.Empty(model.PendingQuestions);
+
+        var newer = Hook("PreToolUse", 7, call: "new")!;
+        model.Apply(newer);
+        model.Apply(Hook("PreToolUse", 5, call: "ended")!);
+        model.Apply(Hook("SessionEnd", 5)!);
+        Assert.Equal(Assert.Single(newer.QuestionIds!), Assert.Single(model.PendingQuestions).Id);
+        Assert.Equal(1, model.Summarize(WorkProvider.CodexDesktop, Now.AddMinutes(11), true).QuestionWaiting);
+    }
+
+    [Fact]
     public void EarlyShownSurvivesRestartUntilEachAnswer()
     {
         string root = Directory.CreateDirectory(Path.Combine(Environment.GetEnvironmentVariable("AI_USAGE_MONITOR_TEST_ARTIFACTS_ROOT") ?? AppContext.BaseDirectory, "early-shown-" + Guid.NewGuid().ToString("N"))).FullName;

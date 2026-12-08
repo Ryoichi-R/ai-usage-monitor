@@ -90,13 +90,24 @@ public sealed class StartupPlacementTests
         Assert.True(window.TryBeginUserMove());
         var desired = new PixelPoint(300, 300);
         window.Position = desired;
-        window.CompleteUserMove();
-        source.Completion.SetResult(AvailableObservation());
-        await starting;
-        MainWindowTestSupport.Settle(window);
-        Assert.Equal(desired, window.Position);
+        // Hold the pending position write until shutdown has started.
+        var gate = (SemaphoreSlim)typeof(WidgetHost).GetField("_settingsGate",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(fixture.Host)!;
+        await gate.WaitAsync();
+        Task closing;
+        try
+        {
+            window.CompleteUserMove();
+            source.Completion.SetResult(AvailableObservation());
+            await starting;
+            MainWindowTestSupport.Settle(window);
+            Assert.Equal(desired, window.Position);
+            closing = fixture.Host.DisposeAsync().AsTask();
+            Assert.False(closing.IsCompleted);
+        }
+        finally { gate.Release(); }
+        await closing;
         Assert.NotEqual(fixture.Saved.CustomTopFraction, fixture.Host.Settings.CustomTopFraction);
-        await fixture.Host.DisposeAsync();
         using var stored = new FileSystemSettingsStore(fixture.Paths.SettingsFilePath);
         Assert.Equal(fixture.Host.Settings.CustomTopFraction, (await stored.LoadAsync()).CustomTopFraction);
         Assert.Empty(Directory.GetFiles(Path.GetDirectoryName(fixture.Paths.SettingsFilePath)!, "*.tmp"));

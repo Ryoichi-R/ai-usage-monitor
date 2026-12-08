@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([switch]$StaticOnly)
+param([switch]$StaticOnly, [string]$OutputRoot = [IO.Path]::GetTempPath())
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -180,17 +180,18 @@ if ($StaticOnly) {
 }
 if (-not $IsWindows) { throw 'WINDOWS_REQUIRED: use -StaticOnly for source contracts on macOS/Linux.' }
 
-$workspaceRoot = [IO.Path]::GetFullPath((Join-Path $projectRoot '..\..'))
-$testResultsRoot = Join-Path $workspaceRoot 'TestResults'
-$ownedRoot = Join-Path $testResultsRoot ('launcher-portability-' + [Guid]::NewGuid().ToString('N'))
-$metacharacterSegment = 'space 日本語 & caret^ percent%marker bang!'
+. (Join-Path $PSScriptRoot 'resolve-ai-usage-monitor-build-paths.ps1')
+$outputParent = Assert-AiUsageMonitorTestOutputParent -Path $OutputRoot -ProjectRoot $projectRoot
+# cmd.exe must still resolve the nested fixture when the OS temporary path is long.
+$ownedRoot = Join-Path $outputParent ('lc-' + [Guid]::NewGuid().ToString('N'))
+$metacharacterSegment = '日本語 & ^ %marker !'
 $fixtureRoot = Join-Path $ownedRoot $metacharacterSegment
-$safeWorkspaceRoot = $workspaceRoot.TrimEnd([IO.Path]::DirectorySeparatorChar)
+$safeOutputParent = $outputParent.TrimEnd([IO.Path]::DirectorySeparatorChar)
 $safeOwnedRoot = [IO.Path]::GetFullPath($ownedRoot)
 if (-not $safeOwnedRoot.StartsWith(
-        $safeWorkspaceRoot + [IO.Path]::DirectorySeparatorChar,
+        $safeOutputParent + [IO.Path]::DirectorySeparatorChar,
         [StringComparison]::OrdinalIgnoreCase)) {
-    throw 'Launcher fixture escaped the workspace root.'
+    throw 'Launcher fixture escaped its output root.'
 }
 
 try {
@@ -227,7 +228,7 @@ exit /b 0
     Set-AsciiFile -Path $x64StubPath -Value $x64Stub
     Set-AsciiFile -Path $arm64StubPath -Value $arm64Stub
 
-    $argumentPath = Join-Path $fixtureProject 'output space 日本語 & caret^ percent%arg bang!'
+    $argumentPath = Join-Path $fixtureProject '出力 & ^ %arg !'
     [IO.Directory]::CreateDirectory($argumentPath) | Out-Null
     Set-AsciiFile -Path (Join-Path $argumentPath 'marker-name') -Value 'marker'
     $relativeArgument = [IO.Path]::GetRelativePath($fixtureProject, $argumentPath)
@@ -354,7 +355,7 @@ exit /b 0
     )
 }
 finally {
-    if ((Split-Path -Leaf $safeOwnedRoot) -like 'launcher-portability-*' -and
+    if ((Split-Path -Leaf $safeOwnedRoot) -cmatch '^lc-[a-f0-9]{32}$' -and
         (Test-Path -LiteralPath $safeOwnedRoot)) {
         Remove-Item -LiteralPath $safeOwnedRoot -Recurse -Force
     }

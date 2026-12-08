@@ -53,11 +53,36 @@ public sealed class ClaudeSessionStatusTests : IDisposable
     }
 
     [Fact]
+    public void LaterPollFindsIdleRecordBeyondTheFirst256Files()
+    {
+        for (int pid = 1000; pid < 1256; pid++) WriteRecord(pid + ".json", new { });
+        DateTimeOffset idleAt = Asked.AddMinutes(1);
+        WriteRecord("1256.json", new
+        {
+            pid = 1256,
+            sessionId = SessionId,
+            status = "idle",
+            entrypoint = "claude-desktop",
+            kind = "interactive",
+            statusUpdatedAt = idleAt.ToUnixTimeMilliseconds(),
+        });
+        var source = new ClaudeSessionStatus(_root, _root);
+        Assert.Empty(source.ReadIdleSince([Question()]));
+        Assert.Equal(idleAt, source.ReadIdleSince([Question()])[SessionHash]);
+        Assert.Empty(source.ReadIdleSince([Question()]));
+        Assert.Equal(idleAt, source.ReadIdleSince([Question()])[SessionHash]);
+    }
+
+    [Fact]
     public void ReadsNothingWithoutAnOpenQuestionWaitOrForAnotherSession()
     {
         WriteRecord("42.json", new
         {
-            pid = 42, sessionId = SessionId, status = "idle", entrypoint = "claude-desktop", kind = "interactive",
+            pid = 42,
+            sessionId = SessionId,
+            status = "idle",
+            entrypoint = "claude-desktop",
+            kind = "interactive",
             statusUpdatedAt = Asked.AddMinutes(1).ToUnixTimeMilliseconds(),
         });
         var source = new ClaudeSessionStatus(_root, _root);
@@ -73,8 +98,13 @@ public sealed class ClaudeSessionStatusTests : IDisposable
     {
         WriteRecord("42.json", new
         {
-            pid = 42, sessionId = SessionId, status = "idle", entrypoint = "claude-desktop", kind = "interactive",
-            statusUpdatedAt = Asked.AddMinutes(1).ToUnixTimeMilliseconds(), padding = new string('x', 9000),
+            pid = 42,
+            sessionId = SessionId,
+            status = "idle",
+            entrypoint = "claude-desktop",
+            kind = "interactive",
+            statusUpdatedAt = Asked.AddMinutes(1).ToUnixTimeMilliseconds(),
+            padding = new string('x', 9000),
         });
         Assert.Empty(new ClaudeSessionStatus(_root, _root).ReadIdleSince([Question()]));
 
@@ -82,7 +112,11 @@ public sealed class ClaudeSessionStatusTests : IDisposable
         string sessions = Directory.CreateDirectory(Path.Combine(profile, ".claude", "sessions")).FullName;
         File.WriteAllText(Path.Combine(sessions, "42.json"), JsonSerializer.Serialize(new
         {
-            pid = 42, sessionId = SessionId, status = "idle", entrypoint = "claude-desktop", kind = "interactive",
+            pid = 42,
+            sessionId = SessionId,
+            status = "idle",
+            entrypoint = "claude-desktop",
+            kind = "interactive",
             statusUpdatedAt = Asked.AddMinutes(2).ToUnixTimeMilliseconds(),
         }));
         Assert.Equal(Asked.AddMinutes(2), new ClaudeSessionStatus(profile).ReadIdleSince([Question()])[SessionHash]);

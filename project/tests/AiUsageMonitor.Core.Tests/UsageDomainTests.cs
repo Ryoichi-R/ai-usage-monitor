@@ -10,6 +10,31 @@ namespace AiUsageMonitor.Core.Tests;
 public sealed class UsageDomainTests
 {
     [Fact]
+    public async Task LockedPrimarySettingsNeverApplyTheOlderBackup()
+    {
+        string directory = Path.Combine(Path.GetTempPath(), "AiUsageMonitor.Tests", Guid.NewGuid().ToString("N"));
+        string path = Path.Combine(directory, "settings.json");
+        try
+        {
+            using var store = new FileSystemSettingsStore(path);
+            await store.SaveAsync(new AppSettings { ShowClaudeUsage = false, StartWithWindows = false });
+            await store.SaveAsync(new AppSettings { ShowClaudeUsage = true, StartWithWindows = true });
+            Task<AppSettings> pending;
+            using (File.Open(path, FileMode.Open, FileAccess.Read, FileShare.None))
+            {
+                await Assert.ThrowsAsync<IOException>(() => store.LoadAsync());
+                pending = store.LoadAsync();
+                Assert.False(pending.IsCompleted);
+            }
+            AppSettings settings = await pending;
+            Assert.True(settings.ShowClaudeUsage);
+            Assert.True(settings.StartWithWindows);
+            Assert.False(File.Exists(path + ".corrupt"));
+        }
+        finally { if (Directory.Exists(directory)) Directory.Delete(directory, true); }
+    }
+
+    [Fact]
     public void DisplayModeDefaultsToStandardAndUnknownValuesNormalizeToStandard()
     {
         Assert.Equal(WidgetDisplayMode.Standard, new AppSettings().DisplayMode);

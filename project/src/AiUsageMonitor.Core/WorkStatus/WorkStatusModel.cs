@@ -23,7 +23,8 @@ public sealed record WorkSession(WorkProvider Provider, string SessionId, string
     WorkSessionState State, DateTimeOffset At, long Order, bool CompletionRetractable = false,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool InputPending = false,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] DateTimeOffset? LastOrdinaryPromptAt = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] DateTimeOffset? LastResponseEndedAt = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] DateTimeOffset? LastResponseEndedAt = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] DateTimeOffset? LastSessionEndedAt = null);
 public sealed record WorkNotice(string Id, WorkProvider Provider, string SessionId, string TurnId,
     WorkSessionState State, DateTimeOffset At);
 public sealed record WorkStatusSummary(int Running, int Waiting, int Unknown, int Completed,
@@ -96,6 +97,15 @@ public sealed class WorkStatusModel : IWorkStatusView
         }
         bool sameTurn = previous is null || previous.TurnId.Length == 0 || value.TurnId.Length == 0 ||
             previous.TurnId == value.TurnId;
+        DateTimeOffset? sessionEndedAt = previous?.LastSessionEndedAt;
+        if (sameTurn && value is { Provider: WorkProvider.CodexDesktop, Kind: WorkEventKind.Ended } &&
+            (sessionEndedAt is null || value.At > sessionEndedAt))
+        {
+            sessionEndedAt = value.At;
+            RetireQuestions(value.SessionId, value.At, inclusive: true);
+        }
+        if (value.Kind is WorkEventKind.QuestionOpened or WorkEventKind.QuestionShown && value.At <= sessionEndedAt)
+            return true;
         bool codexResponseEnded = sameTurn && value.Provider == WorkProvider.CodexDesktop &&
             value.Kind is WorkEventKind.StopCandidate or WorkEventKind.Completed or WorkEventKind.Interrupted or WorkEventKind.Failed;
         DateTimeOffset? responseEndedAt = ResponseEndedAt(previous);
@@ -150,8 +160,14 @@ public sealed class WorkStatusModel : IWorkStatusView
         {
             // A later activity can arrive before its prompt. Retain the question boundary
             // without rolling back the newer session state.
-            if (lastOrdinaryPromptAt != previous.LastOrdinaryPromptAt || responseEndedAt != previous.LastResponseEndedAt)
-                Sessions[index] = previous with { LastOrdinaryPromptAt = lastOrdinaryPromptAt, LastResponseEndedAt = responseEndedAt };
+            if (lastOrdinaryPromptAt != previous.LastOrdinaryPromptAt || responseEndedAt != previous.LastResponseEndedAt ||
+                sessionEndedAt != previous.LastSessionEndedAt)
+                Sessions[index] = previous with
+                {
+                    LastOrdinaryPromptAt = lastOrdinaryPromptAt,
+                    LastResponseEndedAt = responseEndedAt,
+                    LastSessionEndedAt = sessionEndedAt,
+                };
             return true;
         }
         if (!sameTurn && value.Kind != WorkEventKind.Started) return true;
@@ -177,8 +193,6 @@ public sealed class WorkStatusModel : IWorkStatusView
         bool inputPending = value.Kind is WorkEventKind.Waiting or WorkEventKind.Activity &&
             (value.InputPending ?? previous?.InputPending ?? false);
         if (inputPending) state = WorkSessionState.Waiting;
-        if (value.Kind == WorkEventKind.Ended && value.Provider == WorkProvider.CodexDesktop)
-            RetireQuestions(value.SessionId);
         // A Stop-derived completion is retracted when the same turn continues before the next prompt:
         // tool activity, a new wait, or another Stop (stop_hook_active=true arrives as a candidate).
         bool retracts = previous?.CompletionRetractable == true &&
@@ -189,7 +203,8 @@ public sealed class WorkStatusModel : IWorkStatusView
                 (clearsCandidates && n.State == WorkSessionState.StopCandidate ||
                     retracts && n.TurnId == turn && n.State == WorkSessionState.Completed));
         var session = new WorkSession(value.Provider, value.SessionId, turn, state, value.At,
-            value.Order, value.Kind == WorkEventKind.Completed && value.CompletionRetractable, inputPending, lastOrdinaryPromptAt, responseEndedAt);
+            value.Order, value.Kind == WorkEventKind.Completed && value.CompletionRetractable, inputPending,
+            lastOrdinaryPromptAt, responseEndedAt, sessionEndedAt);
         if (index >= 0) Sessions[index] = session; else Sessions.Add(session);
         if (state is WorkSessionState.Completed or WorkSessionState.Interrupted or WorkSessionState.Failed or WorkSessionState.StopCandidate)
         {
@@ -226,18 +241,19 @@ public sealed class WorkStatusModel : IWorkStatusView
         return changed;
     }
 
-    private void RetireQuestions(string sessionId, DateTimeOffset? before = null, bool unconfirmedOnly = false)
+    private void RetireQuestions(string sessionId, DateTimeOffset before, bool unconfirmedOnly = false, bool inclusive = false)
     {
+        bool Keep(DateTimeOffset? at) => inclusive ? at > before : at >= before;
         if (!unconfirmedOnly)
             EarlyConfirmations.RemoveAll(q =>
             {
-                if (q.SessionId != sessionId || q.At >= before) return false;
+                if (q.SessionId != sessionId || Keep(q.At)) return false;
                 AnsweredQuestionIds.Add(sessionId + ":" + q.Id);
                 return true;
             });
         PendingQuestions.RemoveAll(question =>
         {
-            if (question.SessionId != sessionId || (before is not null && question.OpenedAt >= before) ||
+            if (question.SessionId != sessionId || Keep(question.OpenedAt) ||
                 unconfirmedOnly && (!question.Unconfirmed || question.OpenedAt is null)) return false;
             AnsweredQuestionIds.Add(sessionId + ":" + question.Id);
             return true;

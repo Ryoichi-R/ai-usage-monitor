@@ -7,8 +7,8 @@ internal sealed class WorkStatusRuntime : IAsyncDisposable
 {
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly Action<string, Exception?> _diagnostic;
-    private readonly WorkStatusCollector? _collector;
-    private readonly string? _startupProblem;
+    private WorkStatusCollector? _collector;
+    private const string LoadProblem = "作業状態を読み込めません。元の状態ファイルは保持しています。";
     private readonly string _root;
     private readonly Func<IReadOnlyList<WorkSession>, DateTimeOffset, IReadOnlyDictionary<string, DateTimeOffset>>? _readClaudeBusySince;
     private readonly Func<IReadOnlyList<WorkSession>, IReadOnlyDictionary<string, DateTimeOffset>>? _readClaudeIdleSince;
@@ -25,8 +25,7 @@ internal sealed class WorkStatusRuntime : IAsyncDisposable
         try { _collector = new(new(root)); _current = _collector.CurrentView; }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
         {
-            _startupProblem = "作業状態を読み込めません。元の状態ファイルは保持しています。";
-            _current = _current with { Problem = _startupProblem };
+            _current = _current with { Problem = LoadProblem };
             Report("work-status-load-failed", error);
         }
     }
@@ -36,13 +35,13 @@ internal sealed class WorkStatusRuntime : IAsyncDisposable
 
     public async Task<WorkStatusViewSnapshot> PollAsync(CancellationToken cancellationToken, bool observeClaude = false)
     {
-        if (_collector is null) return new(_current.Model, _startupProblem);
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             (_current, ClaudeBusySince) = await Task.Run(() =>
             {
                 DateTimeOffset now = DateTimeOffset.UtcNow;
+                _collector ??= new WorkStatusCollector(new(_root));
                 WorkStatusViewSnapshot snapshot = _collector.PollView(now, observeClaude ? _readClaudeIdleSince : null);
                 return (snapshot, observeClaude ? _readClaudeBusySince?.Invoke(snapshot.Model.Sessions, now) : null);
             }, cancellationToken).ConfigureAwait(false);
@@ -55,6 +54,9 @@ internal sealed class WorkStatusRuntime : IAsyncDisposable
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
         {
             ClaudeBusySince = null;
+            // The constructor already reported the failed load. Keep the last
+            // snapshot intact and try opening the store again on the next poll.
+            if (_collector is null) return _current;
             _current = new(_current.Model, "作業状態の取得・保存に失敗。未確認通知は保持しています。");
             Report("work-status-poll-failed", error);
         }

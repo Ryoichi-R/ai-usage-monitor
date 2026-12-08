@@ -60,7 +60,7 @@ $env:AI_USAGE_MONITOR_TEST_ARTIFACTS_ROOT = $testOutput.ArtifactsPath
     & (Join-Path $PSScriptRoot 'test-version-info-contract.ps1') -FixtureRoot (Join-Path $testOutput.OutputRoot 'version-contract-fixtures')
     if ($LASTEXITCODE -ne 0) { throw 'Version information build contract failed.' }
     $launcherContract = Join-Path $PSScriptRoot 'test-rebuild-launcher-contract.ps1'
-    & $launcherContract
+    & $launcherContract -OutputRoot $testOutput.OutputRoot
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     if (-not $Coverage) {

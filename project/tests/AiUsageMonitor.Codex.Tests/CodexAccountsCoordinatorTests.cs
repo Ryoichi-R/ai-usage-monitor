@@ -316,6 +316,38 @@ public sealed class CodexAccountsCoordinatorTests
     }
 
     [Fact]
+    public async Task DuplicateDetectedByOwnNotificationAllowsSubsequentRefresh()
+    {
+        string root = CreateRoot();
+        try
+        {
+            string first = Directory.CreateDirectory(Path.Combine(root, "notification-switch", "account-a")).FullName;
+            string second = Directory.CreateDirectory(Path.Combine(root, "notification-switch", "account-b")).FullName;
+            await using var coordinator = new CodexAccountsCoordinator(null, root,
+                notificationCooldown: TimeSpan.FromMilliseconds(50), notificationDebounce: TimeSpan.FromMilliseconds(20));
+            var snapshots = new ConcurrentDictionary<string, CodexAccountSnapshot>();
+            var duplicate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            coordinator.SnapshotChanged += snapshot =>
+            {
+                snapshots[snapshot.AccountId] = snapshot;
+                if (snapshot.AccountId == "b" && snapshot.Snapshot.Reason == "DUPLICATE_ACCOUNT")
+                    duplicate.TrySetResult();
+            };
+            await coordinator.ConfigureAsync(Settings(first, second), null);
+            await coordinator.RefreshAsync();
+            Assert.Equal(UsageAvailability.Available, snapshots["b"].Snapshot.Availability);
+            await File.WriteAllTextAsync(Path.Combine(second, "switch-identity"), "");
+            await duplicate.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            snapshots.TryRemove("a", out _);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            await coordinator.RefreshAsync(timeout.Token);
+            Assert.Equal(UsageAvailability.Available, snapshots["a"].Snapshot.Availability);
+            Assert.Equal("DUPLICATE_ACCOUNT", snapshots["b"].Snapshot.Reason);
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
     public async Task ReorderingDuplicateAccountsMakesTheFirstAccountAuthoritative()
     {
         string root = CreateRoot();

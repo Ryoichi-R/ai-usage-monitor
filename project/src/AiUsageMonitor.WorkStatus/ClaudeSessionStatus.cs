@@ -15,6 +15,7 @@ public sealed class ClaudeSessionStatus(string userProfile, string? configDirect
 {
     private const int MaxSessionFiles = 256;
     private const int MaxMetadataBytes = 8192;
+    private string? _lastFile;
     private readonly string _sessions = Path.Combine(
         Path.IsPathFullyQualified(configDirectory ?? "") ? configDirectory! : Path.Combine(userProfile, ".claude"), "sessions");
 
@@ -29,7 +30,11 @@ public sealed class ClaudeSessionStatus(string userProfile, string? configDirect
         try
         {
             WorkStatusPaths.RejectLinks(_sessions);
-            foreach (string path in Directory.EnumerateFiles(_sessions, "*.json").Take(MaxSessionFiles))
+            string[] batch = Directory.EnumerateFiles(_sessions, "*.json")
+                .Where(path => string.CompareOrdinal(path, _lastFile) > 0)
+                .Order(StringComparer.Ordinal).Take(MaxSessionFiles + 1).ToArray();
+            _lastFile = batch.Length > MaxSessionFiles ? batch[MaxSessionFiles - 1] : null;
+            foreach (string path in batch.Take(MaxSessionFiles))
             {
                 if (!int.TryParse(Path.GetFileNameWithoutExtension(path), NumberStyles.None, CultureInfo.InvariantCulture,
                     out int pid) || pid <= 0) continue;

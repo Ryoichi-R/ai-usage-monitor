@@ -286,6 +286,34 @@ public sealed partial class WorkStatusPresentationTests
         finally { window.Close(); }
     }
     [Fact]
+    public async Task ReleasedStartupLockRecoversAndConsumesQueuedEvent()
+    {
+        string root = WorkStatusTestDirectory.Create("startup-lock");
+        try
+        {
+            var store = new WorkStatusStore(root);
+            store.Save(new WorkStatusModel());
+            WorkStatusRuntime runtime;
+            using (File.Open(Path.Combine(root, "state.json"), FileMode.Open, FileAccess.Read, FileShare.None))
+            {
+                runtime = new WorkStatusRuntime(root, (_, _) => { });
+                Assert.NotNull(runtime.Current.Problem);
+                WorkStatusCollector.WriteEvent(root, new(1, "queued", WorkProvider.CodexDesktop, "s", "t",
+                    WorkEventKind.Started, DateTimeOffset.UtcNow, true));
+            }
+            await using (runtime)
+            {
+                var recovered = await runtime.PollAsync(CancellationToken.None);
+                Assert.Null(recovered.Problem);
+                Assert.Equal(WorkSessionState.Running, Assert.Single(recovered.Model.Sessions).State);
+                Assert.Single(store.Load().Sessions);
+                Assert.Empty(Directory.GetFiles(Path.Combine(root, "events")));
+            }
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
     public async Task CorruptWorkStateStopsOnlyWorkRuntimeAndRetainsOriginal()
     {
         string parent = Environment.GetEnvironmentVariable("AI_USAGE_MONITOR_TEST_ARTIFACTS_ROOT") ?? AppContext.BaseDirectory;

@@ -285,6 +285,7 @@ public sealed class WidgetHost : IAsyncDisposable
         AppSettings captured = CaptureCurrentPosition();
         if (captured == _settings) return;
         if (!await UpdateSettingsAsync(latest => PlacementSettingsComposer.UseCapturedPosition(latest, captured))) return;
+        if (_disposed != 0) return;
         _window?.ApplySettings(_settings, reposition: false);
         ApplyLayer();
     }
@@ -942,6 +943,7 @@ public sealed class WidgetHost : IAsyncDisposable
         _workSetupWindow?.Close();
         if (_codexCoordinator is not null) await _codexCoordinator.DisposeAsync();
         if (_claudeListener is not null) await _claudeListener.DisposeAsync();
+        await _positionSaveTask;
         _background?.Dispose();
         _settingsWindow?.Close();
         _claudeSetupWindow?.Close();
@@ -949,7 +951,6 @@ public sealed class WidgetHost : IAsyncDisposable
         _window?.Close();
         _tray?.Dispose();
         _layer?.Dispose();
-        await _positionSaveTask;
         _store?.Dispose();
         _refreshGate.Dispose();
         _lifetime.Dispose();

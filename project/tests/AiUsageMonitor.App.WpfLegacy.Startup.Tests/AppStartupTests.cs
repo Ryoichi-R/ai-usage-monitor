@@ -17,6 +17,12 @@ namespace AiUsageMonitor.App.Tests;
 [Trait("Category", "Interactive")]
 public sealed class AppStartupTests
 {
+    private static AppSettings ReadSavedSettings(string path)
+    {
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+        return JsonSerializer.Deserialize<AppSettings>(stream)!;
+    }
+
     [Fact]
     public void StartupWithDisabledProvidersUsesIsolatedSettingsAndClosesCleanly()
     {
@@ -119,8 +125,7 @@ public sealed class AppStartupTests
                         await Task.Delay(10);
                     }
                     Assert.Equal(125, window.Settings.UiScalePercent);
-                    AppSettings saved = JsonSerializer.Deserialize<AppSettings>(
-                        File.ReadAllText(paths.SettingsFilePath))!;
+                    AppSettings saved = ReadSavedSettings(paths.SettingsFilePath);
                     Assert.Equal(125, saved.UiScalePercent);
                     Assert.False(saved.ShowClaudeUsage);
 
@@ -225,13 +230,12 @@ public sealed class AppStartupTests
                     setupTimer.Stop();
                     if (setupFailure is not null) ExceptionDispatchInfo.Capture(setupFailure).Throw();
                     Assert.True(setupOpened);
-                    for (int attempt = 0; attempt < 100; attempt++)
+                    for (int attempt = 0; attempt < 100 && window.Settings.RefreshIntervalSeconds != 600; attempt++)
                     {
-                        saved = JsonSerializer.Deserialize<AppSettings>(
-                            File.ReadAllText(paths.SettingsFilePath))!;
-                        if (saved.RefreshIntervalSeconds == 600) break;
                         await Task.Delay(10);
                     }
+                    Assert.Equal(600, window.Settings.RefreshIntervalSeconds);
+                    saved = ReadSavedSettings(paths.SettingsFilePath);
                     Assert.Equal(600, saved.RefreshIntervalSeconds);
                     Assert.True(saved.ShowClaudeUsage);
                     Assert.True(saved.ClaudeSetupCompleted);
