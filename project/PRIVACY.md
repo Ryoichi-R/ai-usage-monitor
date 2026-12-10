@@ -39,4 +39,4 @@ Codexの質問カードについては、同じhook入力のtool名・call ID・
 
 Windows/Macとも既存data root配下を使用し、PC間同期や外部送信をしない。Desktop由来の判定は祖先PID・実行ファイルpath（MacはPID再利用確認のため起動時刻も使用）だけで行い、コマンドラインや環境変数を読まない。作業状態用error.logは上限1MiBでUTC・型・HResult・入力値やファイル名を含まないstackを記録する。例外message/Dataやraw payloadは記録しない。
 
-表示OFF・再起動では未確認通知を消さず、本人の確認と保存成功後だけ確認済みにする。旧版の状態を本人が選択して移行する場合は、旧snapshotをlegacy-backupsへ保持し通知だけを引き継ぐ。[保存と制限](docs/work-status.md)を参照。
+表示OFF・再起動では未確認通知を消さず、本人の確認と保存成功後だけ確認済みにする。保存したsession・通知・確認済みIDは最終更新から30日で自動削除する（入力待ち・質問待ちが続いているsessionを除く）。旧版の状態を本人が選択して移行する場合は、旧snapshotをlegacy-backupsへ保持し通知だけを引き継ぐ。[保存と制限](docs/work-status.md)を参照。

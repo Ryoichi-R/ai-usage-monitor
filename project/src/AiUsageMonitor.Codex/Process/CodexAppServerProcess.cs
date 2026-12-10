@@ -140,8 +140,13 @@ public sealed class CodexAppServerProcess : IAsyncDisposable
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return;
 
+        // The connection, process and guard are released independently: a failure while closing
+        // one of them must not leave the app-server process running or its lifetime guard open.
         if (_connection is not null)
-            await _connection.DisposeAsync().ConfigureAwait(false);
+        {
+            try { await _connection.DisposeAsync().ConfigureAwait(false); }
+            catch (Exception) { }
+        }
 
         if (_process is not null)
         {
@@ -157,15 +162,28 @@ public sealed class CodexAppServerProcess : IAsyncDisposable
                     await _process.WaitForExitAsync().ConfigureAwait(false);
                 }
             }
-            catch (InvalidOperationException) { }
+            catch (Exception exception) when (
+                exception is InvalidOperationException or IOException or System.ComponentModel.Win32Exception)
+            {
+            }
         }
 
         _processLifetime.Cancel();
-        if (_session is not null) await _session.DisposeAsync().ConfigureAwait(false);
-        if (_stderrTask is not null)
-            await _stderrTask.ConfigureAwait(false);
-        _process?.Dispose();
-        _lifetimeGuard?.Dispose();
-        _processLifetime.Dispose();
+        try
+        {
+            if (_session is not null) await _session.DisposeAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            if (_stderrTask is not null)
+            {
+                // stderr is only drained; a pipe failure observed before shutdown is not actionable.
+                try { await _stderrTask.ConfigureAwait(false); }
+                catch (Exception) { }
+            }
+            _process?.Dispose();
+            _lifetimeGuard?.Dispose();
+            _processLifetime.Dispose();
+        }
     }
 }

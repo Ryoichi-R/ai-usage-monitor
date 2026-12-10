@@ -260,6 +260,59 @@ public sealed class WorkStatusModel : IWorkStatusView
         });
     }
 
+    /// <summary>How long a session, notice or acknowledgement is kept after its last update.</summary>
+    public static TimeSpan Retention => TimeSpan.FromDays(30);
+
+    // An open input wait (a Claude question or a Codex card still counted as waiting) is kept past the retention.
+    private bool IsAwaitingInput(WorkSession session) => IsClaudeQuestionWait(session) ||
+        session.Provider == WorkProvider.CodexDesktop && PendingQuestions.Exists(q => q.SessionId == session.SessionId &&
+            (ResponseEndedAt(session) is not { } endedAt || q.OpenedAt > endedAt));
+
+    private bool Expired(WorkSession session, DateTimeOffset cutoff) => session.At < cutoff && !IsAwaitingInput(session);
+
+    public bool HasExpiredRecords(DateTimeOffset now)
+    {
+        DateTimeOffset cutoff = now - Retention;
+        return Notices.Exists(n => n.At < cutoff) || Sessions.Exists(s => Expired(s, cutoff));
+    }
+
+    /// <summary>
+    /// Removes sessions and notices last updated before the retention period, with the acknowledgement and
+    /// question records of those sessions. Without this the snapshot grows until it exceeds its size limit
+    /// and can no longer be saved. A late event for a removed session can only recreate records older than
+    /// the retention, which the same pass removes again. Unattributed IDs (such as legacy imports) are kept.
+    /// </summary>
+    public bool PruneExpired(DateTimeOffset now)
+    {
+        DateTimeOffset cutoff = now - Retention;
+        var removed = Sessions.Where(s => Expired(s, cutoff)).Select(s => (s.Provider, s.SessionId)).ToHashSet();
+        int changes = Sessions.RemoveAll(s => removed.Contains((s.Provider, s.SessionId))) +
+            Notices.RemoveAll(n => n.At < cutoff);
+        if (removed.Count == 0) return changes > 0;
+        var codexSessions = removed.Where(s => s.Provider == WorkProvider.CodexDesktop).Select(s => s.SessionId)
+            .ToHashSet(StringComparer.Ordinal);
+        changes += AcknowledgedIds.RemoveWhere(id => TryGetAcknowledgedSession(id, out var key) && removed.Contains(key));
+        // Question records are keyed "<session>:<24-hex question id>".
+        changes += AnsweredQuestionIds.RemoveWhere(key => key.Length > 25 && key[^25] == ':' &&
+            codexSessions.Contains(key[..^25]));
+        changes += PendingQuestions.RemoveAll(q => codexSessions.Contains(q.SessionId));
+        changes += EarlyConfirmations.RemoveAll(q => codexSessions.Contains(q.SessionId));
+        return changes > 0;
+    }
+
+    // Notice IDs are "<provider>:<session>:<turn>:<state>"; check IDs add a "status:" prefix.
+    private static bool TryGetAcknowledgedSession(string id, out (WorkProvider Provider, string SessionId) key)
+    {
+        key = default;
+        string[] parts = id.Split(':');
+        int offset = parts.Length > 0 && parts[0] == "status" ? 1 : 0;
+        if (parts.Length < offset + 3 || !Enum.TryParse(parts[offset], ignoreCase: false, out WorkProvider provider) ||
+            !Enum.IsDefined(provider) || parts[offset] != provider.ToString() || parts[offset + 1].Length == 0)
+            return false;
+        key = (provider, parts[offset + 1]);
+        return true;
+    }
+
     public void Acknowledge(IEnumerable<string> ids)
     {
         ArgumentNullException.ThrowIfNull(ids);

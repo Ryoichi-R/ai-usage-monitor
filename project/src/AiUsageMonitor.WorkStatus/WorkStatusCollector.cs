@@ -96,7 +96,11 @@ public sealed class WorkStatusCollector
                     problem = "WORK_STATUS_EVENT_INVALID";
                     continue;
                 }
-                (candidate ??= WorkStatusStore.Copy(_view.Model)).Apply(value);
+                // An event older than the retention describes records that pruning has already removed
+                // (or would remove at once). Consume it without applying so it cannot reopen a wait.
+                if (value.At >= now - WorkStatusModel.Retention)
+                    (candidate ??= WorkStatusStore.Copy(_view.Model)).Apply(value);
+                else candidate ??= WorkStatusStore.Copy(_view.Model);
                 processed.Add((path, value.Id));
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException)
@@ -113,6 +117,9 @@ public sealed class WorkStatusCollector
                 if (next.RetireAbandonedClaudeQuestions(idle, now)) candidate = next;
             }
         }
+        // Keep the snapshot bounded: without pruning it grows until it exceeds WorkStatusStore.MaxBytes.
+        if ((candidate ?? _view.Model).HasExpiredRecords(now))
+            (candidate ??= WorkStatusStore.Copy(_view.Model)).PruneExpired(now);
         // Commit state and deduplication before deleting any processed spool file.
         if (candidate is not null)
         {

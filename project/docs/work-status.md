@@ -26,6 +26,8 @@ WorkStatus/state.jsonとevents/は既存アプリdata rootの配下。Windowsは
 
 状態はversion 1。必須項目はVersion、Sessions、Notices、ProcessedIds、AcknowledgedIds、Imports。通知ID集合、sessionの最終順序、確認済みIDを保存し、再起動で確認済みを復活させない。処理済みspoolはsnapshotを原子的に保存した後に整理する。未知protocol/不正eventは採用・削除せず警告する。同じ不正fileはその起動中に再処理せず、読取失敗は待機して再試行する。
 
+保持期間は最終更新から30日（`WorkStatusModel.Retention`）。0.4.8以降、2秒間隔の取込時に、30日より前に最終更新されたsessionと通知を、そのsessionの確認済みID・回答済み質問・未回答カード記録とあわせて削除し、snapshotを保存する。保持期間を過ぎても、Claudeの質問による入力待ちと、待機中として集計されるCodexの未回答カードがあるsessionは残す。発信元を判別できない確認済みID（旧版から引き継いだ`legacy:`など）は削除しない。30日より古いeventは適用せずにspoolから整理するため、遅れて届いたeventで削除済みのsessionや質問待ちは復活しない。0.4.7以前はこれらを削除せず、通常の利用でもstateが8MiBの上限に達すると保存できなくなり作業状態が停止していた（2026-12-11、約5週間で約0.8MBの実例）。
+
 event protocol 1の必須項目: Protocol、Id、Provider（CodexDesktop=0/ClaudeCode=3）、SessionId、TurnId、Kind、At（UTC）、DesktopVerified。OrderとCompletionRetractableは補助情報。session/turnはhashで、本文・ツール入力は含めない。
 
 CodexはPreModelRequestも明示的な作業開始として受ける。新規チャットの初期送信でUserPromptSubmitやtoolイベントが届かない経路でも、モデル要求開始の受信後に作業中へ移せる。SessionStartだけでは作業中にしない。モデル要求の完了はturn全体の完了を意味しないためPostModelRequestでは応答終了へ移さず、Stop等の既存経路を維持する。model/session/turnのメタデータ以外の要求・応答・エラー本文は保存せず、subagent/未検証由来は既存の規則で除外する。表示を確認した未回答Codexカードは、モデル要求が始まっても解除しない（呼び出しに失敗したカードの例外は質問カードの節を参照）。更新したBridgeと設定例への切替後、本人のReview hooksと実受信を確認するまでは、この経路の実機受入済みとはしない。
@@ -62,7 +64,7 @@ Claude Codeのメインsessionでtool名が正確にAskUserQuestionであるPreT
 
 詳細な検証記録・画面証跡・候補ごとのSHA-256・版・残項目はGit追跡対象外のローカル成果物へ保持する。公開済み基準commit単体、異なるhashの候補、別PCへ結果を自動継承しない。通常運用への切替はbinary公開の承認を意味せず、配布候補の扱いは[公開方針](../../release/README.md)に従う。
 
-要件と試験: 状態/通知/旧終端/確認競合はWorkStatusTests、入力の情報制限と接続例・移行・ログ上限はConnectionAndMigrationTests、利用枠と独立した表示/保存障害の分離はWorkStatusPresentationTests。既存の利用枠・配置・OS寿命管理は既存suiteを回帰する。
+要件と試験: 状態/通知/旧終端/確認競合はWorkStatusTests、保持期間による整理と古いeventの扱いはWorkStatusRetentionTests、入力の情報制限と接続例・移行・ログ上限はConnectionAndMigrationTests、利用枠と独立した表示/保存障害の分離はWorkStatusPresentationTests。既存の利用枠・配置・OS寿命管理は既存suiteを回帰する。
 
 ### macOSの発信元判定と実機確認
 
@@ -88,7 +90,7 @@ Windows/Macの実行物に `--work-status-test-root <絶対path>` を渡すと�
 
 プロジェクトの設定を適用し、Codexでは本人のレビューを終えた後は、作業開始・ツール実行・停止等のイベントを自動受信する。利用者が毎回接続操作をする必要はない。ウィジェットは保存されたイベントを2秒間隔で取り込み、未受信/受信履歴/接続保証の説明は通常画面に表示しない。初期状態の待機中は、特定のチャットの稼働や接続の証明を意味しない。
 
-中断/エラー/過去の状態記録とモニター独自の確認IDは保持するが、通常画面の表示対象にしない。必要な場合だけトレイのprovider別確認操作で保存済み通知を整理できる。Codex Desktopでの閲覧とは同期しないため、これを未読表示として使用しない。通常のSessionEndは待機へ移し、状態不明を増やさない。通常表示を簡略化しても、既存の状態・通知・確認済みIDを削除・自動確認しない。
+中断/エラー/過去の状態記録とモニター独自の確認IDは保持期間（最終更新から30日、上記の状態の節を参照）のあいだ保持するが、通常画面の表示対象にしない。必要な場合だけトレイのprovider別確認操作で保存済み通知を整理できる。Codex Desktopでの閲覧とは同期しないため、これを未読表示として使用しない。通常のSessionEndは待機へ移し、状態不明を増やさない。通常表示を簡略化しても、保持期間内の状態・通知・確認済みIDを削除・自動確認しない。
 
 トレイの各providerの確認操作は、そのメニューの生成時に表示対象だったIDだけを確認する。WindowsのNativeMenu.Openingが発生しない経路にも対応する。確認対象のIDは保存成功後だけ確認済みにし、新たな到着、別provider、取得/保存失敗時の未確認通知を巻き込まない。
 

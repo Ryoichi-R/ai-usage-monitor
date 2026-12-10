@@ -110,6 +110,12 @@ public sealed class JsonRpcConnection(StreamReader reader, StreamWriter writer) 
         {
             TransitionToTerminal(exception);
         }
+        catch (Exception exception)
+        {
+            // Any other reader failure must still fail pending requests now instead of leaving
+            // them to their timeouts, and must not resurface from DisposeAsync.
+            TransitionToTerminal(new IOException("Codex app-server reader stopped.", exception));
+        }
     }
 
     private void ProcessLine(string line)
@@ -124,7 +130,14 @@ public sealed class JsonRpcConnection(StreamReader reader, StreamWriter writer) 
             if (root.ValueKind != JsonValueKind.Object)
                 return;
 
-            if (root.TryGetProperty("id", out JsonElement idElement) &&
+            // Only a numeric id can answer this client's requests. A null id (an uncorrelated
+            // error) or a string id must be ignored, not read as a number. A message that names
+            // a method is a server request or notification even when its id matches ours.
+            bool isMethodCall = root.TryGetProperty("method", out JsonElement method) &&
+                method.ValueKind == JsonValueKind.String;
+            if (!isMethodCall &&
+                root.TryGetProperty("id", out JsonElement idElement) &&
+                idElement.ValueKind == JsonValueKind.Number &&
                 idElement.TryGetInt64(out long id) &&
                 _pending.TryGetValue(id, out TaskCompletionSource<JsonElement>? pending))
             {
@@ -137,8 +150,7 @@ public sealed class JsonRpcConnection(StreamReader reader, StreamWriter writer) 
                 return;
             }
 
-            if (root.TryGetProperty("method", out JsonElement method) &&
-                method.ValueKind == JsonValueKind.String)
+            if (isMethodCall)
             {
                 try { Notification?.Invoke(method.GetString() ?? string.Empty); }
                 catch (Exception) { }
@@ -167,6 +179,10 @@ public sealed class JsonRpcConnection(StreamReader reader, StreamWriter writer) 
         catch (Exception exception) when (exception is IOException or ChannelClosedException)
         {
             TransitionToTerminal(exception);
+        }
+        catch (Exception exception)
+        {
+            TransitionToTerminal(new IOException("Codex app-server writer stopped.", exception));
         }
     }
 
