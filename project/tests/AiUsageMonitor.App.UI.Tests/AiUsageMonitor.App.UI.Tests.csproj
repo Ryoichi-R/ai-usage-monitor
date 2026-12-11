@@ -24,11 +24,13 @@
 
   <ItemGroup>
     <Using Include="Xunit" />
+    <Compile Include="../TestSupport/FakeExecutableLocator.cs" Link="TestSupport/FakeExecutableLocator.cs" />
     <Compile Include="../support/WorkStatusTestDirectory.cs" Link="WorkStatusTestDirectory.cs" />
   </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\AiUsageMonitor.App.UI\AiUsageMonitor.App.UI.csproj" />
+    <ProjectReference Include="../support/AiUsageMonitor.FakeAppServer/AiUsageMonitor.FakeAppServer.csproj" ReferenceOutputAssembly="false" />
   </ItemGroup>
 
 </Project>

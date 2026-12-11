@@ -24,6 +24,54 @@ public sealed class WorkStatusRetentionTests
     }
 
     [Fact]
+    public void DelayedStartReplaysOnlyItsOwnStopEvenAcrossRestart()
+    {
+        string root = Fixture();
+        try
+        {
+            var store = new WorkStatusStore(root);
+            var collector = new WorkStatusCollector(store);
+            var started = Event(WorkEventKind.Started, Now.AddSeconds(-6), "session") with { TurnId = "next", ModelRequest = true };
+            var stopped = Event(WorkEventKind.StopCandidate, Now.AddSeconds(-4), "session") with { TurnId = "next" };
+            WorkStatusCollector.WriteEvent(root, Event(WorkEventKind.Started, Now.AddSeconds(-15), "session"));
+            WorkStatusCollector.WriteEvent(root, Event(WorkEventKind.StopCandidate, Now.AddSeconds(-12), "session"));
+            WorkStatusCollector.WriteEvent(root, stopped);
+            collector.PollView(Now);
+            Assert.Single(store.Load().DeferredCodexStops);
+
+            WorkStatusCollector.WriteEvent(root, started);
+            var restarted = new WorkStatusCollector(store);
+            restarted.PollView(Now.AddSeconds(2));
+            var saved = store.Load();
+            Assert.Empty(saved.DeferredCodexStops);
+            var session = Assert.Single(saved.Sessions);
+            Assert.Equal("next", session.TurnId);
+            Assert.Equal(WorkSessionState.StopCandidate, session.State);
+            Assert.Equal(stopped.At, session.LastResponseEndedAt);
+            Assert.Equal("next", Assert.Single(saved.Notices).TurnId);
+            Assert.Equal(0, saved.Summarize(WorkProvider.CodexDesktop, Now, true).Running);
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [Fact]
+    public void UnmatchedStopsCannotEndOtherTurnsOrAccumulateIndefinitely()
+    {
+        var model = new WorkStatusModel();
+        model.Apply(Event(WorkEventKind.Started, Now.AddMinutes(-2), "s"));
+        for (int i = 0; i <= WorkStatusModel.MaxDeferredStops; i++)
+            model.Apply(Event(WorkEventKind.StopCandidate, Now.AddSeconds(-5), "s") with { TurnId = $"other-{i}" });
+        Assert.Equal(WorkStatusModel.MaxDeferredStops, model.DeferredCodexStops.Count);
+        model.Apply(Event(WorkEventKind.Started, Now.AddSeconds(-10), "s") with { TurnId = "active" });
+        Assert.Equal(WorkSessionState.Running, Assert.Single(model.Sessions).State);
+        Assert.Empty(model.Notices);
+        var later = Now + WorkStatusModel.Retention;
+        Assert.True(model.HasExpiredRecords(later));
+        model.PruneExpired(later);
+        Assert.Empty(model.DeferredCodexStops);
+    }
+
+    [Fact]
     public void PruneRemovesExpiredSessionsWithTheirNoticesAndAcknowledgements()
     {
         var model = new WorkStatusModel();
@@ -81,6 +129,37 @@ public sealed class WorkStatusRetentionTests
 
         Assert.Empty(model.Sessions);
         Assert.Empty(model.PendingQuestions);
+    }
+
+    [Fact]
+    public void RestartDropsOldBatchIdsButDoesNotReplayFilesLeftByCrash()
+    {
+        string root = Fixture();
+        try
+        {
+            var store = new WorkStatusStore(root);
+            for (int run = 0; run < 3; run++)
+            {
+                var started = Event(WorkEventKind.Started, Recent.AddMinutes(run), "current");
+                WorkStatusCollector.WriteEvent(root, started);
+                new WorkStatusCollector(store).PollView(Now);
+                Assert.Equal(started.Id, Assert.Single(store.Load().ProcessedIds));
+            }
+
+            var saved = store.Load();
+            // Simulate a crash after committing the state but before removing the event file.
+            var replay = Event(WorkEventKind.Completed, Recent.AddMinutes(10), "other");
+            saved.ProcessedIds.Add(replay.Id);
+            store.Save(saved);
+            WorkStatusCollector.WriteEvent(root, replay);
+            var restarted = new WorkStatusCollector(store);
+            Assert.Equal("current", Assert.Single(restarted.PollView(Now).Model.Sessions).SessionId);
+            Assert.Empty(restarted.Current.Model.ProcessedIds);
+            Assert.Empty(Directory.EnumerateFiles(Path.Combine(root, "events")));
+            new WorkStatusCollector(store).PollView(Now);
+            Assert.Empty(store.Load().ProcessedIds);
+        }
+        finally { Directory.Delete(root, recursive: true); }
     }
 
     [Fact]

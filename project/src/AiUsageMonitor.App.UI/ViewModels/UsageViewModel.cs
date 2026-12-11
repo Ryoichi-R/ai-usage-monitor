@@ -171,9 +171,7 @@ public sealed class UsageViewModel : INotifyPropertyChanged
 
             account.DisplayName = settings.DisplayName;
             account.IsVisible = true;
-            account.Usage.ShowRateLimits = showRateLimits;
-            account.Usage.ShowAdditionalUsage = showAdditionalUsage;
-            account.Usage.ShowCredits = showCredits;
+            account.Usage.SetCodexVisibility(showRateLimits, showAdditionalUsage, showCredits);
             if (!settings.Enabled)
             {
                 DateTimeOffset now = _clock();
@@ -243,6 +241,18 @@ public sealed class ProviderUsageViewModel : INotifyPropertyChanged
     public bool ShowRateLimits { get; set; } = true;
     public bool ShowAdditionalUsage { get; set; }
     public bool ShowCredits { get; set; }
+    private UsageSnapshot? _lastCodexSnapshot;
+
+    internal void SetCodexVisibility(bool rateLimits, bool additionalUsage, bool credits)
+    {
+        if (ShowRateLimits == rateLimits && ShowAdditionalUsage == additionalUsage && ShowCredits == credits) return;
+        ShowRateLimits = rateLimits;
+        ShowAdditionalUsage = additionalUsage;
+        ShowCredits = credits;
+        // Settings may join a refresh that has already read Codex. Apply visibility immediately.
+        if (_lastCodexSnapshot is { } snapshot) Apply(snapshot);
+    }
+
     private string _statusText = "LOADING…";
     private ProviderStatusKind _statusKind;
     private string _freshnessText = string.Empty;
@@ -297,6 +307,7 @@ public sealed class ProviderUsageViewModel : INotifyPropertyChanged
         bool cliScreen = false,
         DateTimeOffset? cliObservationExpiresAt = null)
     {
+        _lastCodexSnapshot = snapshot.Provider == UsageProvider.Codex ? snapshot : null;
         Rows.Clear();
         bool showRows = !snapshot.IsStale && snapshot.Availability != UsageAvailability.Stale;
         DateTimeOffset now = _clock();

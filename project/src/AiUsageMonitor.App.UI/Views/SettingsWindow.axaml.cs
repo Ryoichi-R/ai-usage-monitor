@@ -185,6 +185,8 @@ public partial class SettingsWindow : Window
     /// <summary>保存ボタンで閉じた場合にtrue。</summary>
     public bool Saved { get; private set; }
 
+    internal bool PlacementEdited { get; private set; }
+
     public event Action? ClaudeSetupRequested;
 
     internal IReadOnlyList<CodexAccountEditor> CodexAccountEditors => _codexAccounts;
@@ -216,6 +218,7 @@ public partial class SettingsWindow : Window
 
     internal void SaveCurrentPosition()
     {
+        PlacementEdited = true;
         AppSettings captured = _captureCurrentPosition();
         _settings = PlacementSettingsComposer.UseCapturedPosition(ReadControlsLenient(_settings), captured);
         SetPlacementMode(PlacementMode.Custom);
@@ -226,6 +229,7 @@ public partial class SettingsWindow : Window
 
     internal void ResetPosition()
     {
+        PlacementEdited = true;
         SetPlacementMode(PlacementMode.Preset);
         _settings = PlacementSettingsComposer.UsePreset(ReadControlsLenient(_settings) with
         {
@@ -613,12 +617,16 @@ public partial class SettingsWindow : Window
 
     private void SelectPresetPlacement()
     {
-        if (!_suppressPlacementModeChange) SetPlacementMode(PlacementMode.Preset);
+        if (_suppressPlacementModeChange) return;
+        PlacementEdited = true;
+        SetPlacementMode(PlacementMode.Preset);
     }
 
     private void SelectCustomPlacement()
     {
-        if (!_suppressPlacementModeChange) SetPlacementMode(PlacementMode.Custom);
+        if (_suppressPlacementModeChange) return;
+        PlacementEdited = true;
+        SetPlacementMode(PlacementMode.Custom);
     }
 
     private void SetPlacementMode(PlacementMode mode)

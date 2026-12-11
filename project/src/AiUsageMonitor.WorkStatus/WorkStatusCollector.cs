@@ -57,9 +57,9 @@ public sealed class WorkStatusCollector
         Func<IReadOnlyList<WorkSession>, IReadOnlyDictionary<string, DateTimeOffset>>? readClaudeIdleSince = null)
     {
         string events = WorkStatusPaths.Inside(_store.Root, Path.Combine(_store.Root, "events"));
-        HashSet<string> paths = Directory.Exists(events)
-            ? Directory.EnumerateFiles(events, "*.json").ToHashSet(StringComparer.Ordinal)
-            : new(StringComparer.Ordinal);
+        HashSet<string> paths;
+        try { paths = Directory.EnumerateFiles(events, "*.json").ToHashSet(StringComparer.Ordinal); }
+        catch (DirectoryNotFoundException) { paths = new(StringComparer.Ordinal); }
         WorkStatusModel? candidate = null;
         bool Expired(ShownQuestion q) => now - q.At > WorkStatusModel.ConfirmationLifetime;
         if (_view.Model.EarlyConfirmations.Exists(Expired))
@@ -120,6 +120,14 @@ public sealed class WorkStatusCollector
         // Keep the snapshot bounded: without pruning it grows until it exceeds WorkStatusStore.MaxBytes.
         if ((candidate ?? _view.Model).HasExpiredRecords(now))
             (candidate ??= WorkStatusStore.Copy(_view.Model)).PruneExpired(now);
+        // The durable snapshot contains the last batch even after its files were deleted.
+        // Only retire old IDs after reading the entire spool, including crash replays. Never
+        // infer that an unreadable file or a file beyond the batch limit is already gone.
+        if (_view.Model.ProcessedIds.Count > 0 && processed.Count == paths.Count)
+        {
+            candidate ??= WorkStatusStore.Copy(_view.Model);
+            candidate.ProcessedIds.IntersectWith(processed.Select(item => item.Id));
+        }
         // Commit state and deduplication before deleting any processed spool file.
         if (candidate is not null)
         {

@@ -30,7 +30,6 @@ public sealed class CodexAccountsCoordinator : IAsyncDisposable
     private readonly TimeSpan _notificationDebounce;
     private readonly SemaphoreSlim _configurationGate = new(1, 1);
     private readonly SemaphoreSlim _configurationChanged = new(0, 1);
-    private readonly SemaphoreSlim _resultGate = new(1, 1);
     private readonly SemaphoreSlim _probeGate = new(1, 1);
     private readonly CancellationTokenSource _lifetime = new();
     private IReadOnlyList<string> _accountOrder = [];
@@ -56,6 +55,9 @@ public sealed class CodexAccountsCoordinator : IAsyncDisposable
     }
 
     public event Action<CodexAccountSnapshot>? SnapshotChanged;
+
+    // Consumers that dispatch snapshots asynchronously must discard queued results after reconfiguration.
+    public long ConfigurationGeneration => Volatile.Read(ref _generation);
 
     public Task ConfigureAsync(AppSettings settings, Func<System.Diagnostics.Process, IDisposable>? lifetimeGuardFactory,
         CancellationToken cancellationToken = default) => ConfigureAsync(settings, lifetimeGuardFactory, null, cancellationToken);
@@ -202,7 +204,16 @@ public sealed class CodexAccountsCoordinator : IAsyncDisposable
             long generation = Volatile.Read(ref _generation);
             if (generation != observedGeneration)
             {
-                string[] configured = OrderedConfiguredAccountIds();
+                string[] configured;
+                // Generation advances before the dictionaries are rebuilt. Observe the
+                // completed set so new accounts cannot miss every subsequent poll.
+                await _configurationGate.WaitAsync(token).ConfigureAwait(false);
+                try
+                {
+                    generation = ConfigurationGeneration;
+                    configured = OrderedConfiguredAccountIds();
+                }
+                finally { _configurationGate.Release(); }
                 TimeSpan pollingInterval = pollingIntervalOverride ?? PollingInterval;
                 DateTimeOffset firstDue = _timeProvider.GetUtcNow() + pollingInterval;
                 dueByAccount = configured
@@ -379,32 +390,16 @@ public sealed class CodexAccountsCoordinator : IAsyncDisposable
                 return null;
 
             runtime.IdentityEmail = result.Identity.Email;
-            bool successfulSnapshot =
-                result.Snapshot.Availability == UsageAvailability.Available &&
-                string.IsNullOrWhiteSpace(result.Snapshot.Reason);
-            if (!successfulSnapshot &&
-                !ShouldRetainSuccessfulAt(result.Snapshot.Reason))
-            {
-                runtime.LastSuccessfulAt = null;
-            }
-            UsageSnapshot snapshot = NormalizeFailure(runtime, result.Snapshot);
-            if (successfulSnapshot)
-            {
-                runtime.LastGood = result.Snapshot;
-                runtime.LastSuccessfulReadAt = completedAt;
-                runtime.LastSuccessfulAt = result.Snapshot.LastSuccessfulAt ??
-                    result.Snapshot.ReceivedAt;
-            }
+            UsageSnapshot snapshot = RecordRead(runtime, result.Snapshot, completedAt);
 
             if (result.Snapshot.Reason == "CODEX_HOME_UNAVAILABLE")
             {
                 runtime.IdentityEmail = null;
-                runtime.LastGood = null;
                 await runtime.ReplaceClientAsync(_clientFactory(runtime.Configuration))
                     .ConfigureAwait(false);
             }
 
-            return new(runtime, snapshot);
+            return runtime.CompleteRead(snapshot);
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
@@ -426,7 +421,7 @@ public sealed class CodexAccountsCoordinator : IAsyncDisposable
                 null,
                 false,
                 null);
-            return new(runtime, fallback);
+            return runtime.CompleteRead(fallback);
         }
         finally
         {
@@ -443,13 +438,16 @@ public sealed class CodexAccountsCoordinator : IAsyncDisposable
         }
     }
 
-    private static UsageSnapshot NormalizeFailure(
-        AccountRuntime runtime,
-        UsageSnapshot snapshot)
+    private static UsageSnapshot RecordRead(AccountRuntime runtime, UsageSnapshot snapshot, DateTimeOffset completedAt)
     {
-        bool retainSuccessfulAt = ShouldRetainSuccessfulAt(snapshot.Reason);
-        if (!retainSuccessfulAt || runtime.LastSuccessfulAt is null)
+        if (snapshot.Availability == UsageAvailability.Available && string.IsNullOrWhiteSpace(snapshot.Reason))
+        {
+            runtime.LastSuccessfulReadAt = completedAt;
+            runtime.LastSuccessfulAt = snapshot.LastSuccessfulAt ?? snapshot.ReceivedAt;
             return snapshot;
+        }
+        if (!ShouldRetainSuccessfulAt(snapshot.Reason)) runtime.LastSuccessfulAt = null;
+        if (runtime.LastSuccessfulAt is null) return snapshot;
 
         return snapshot with
         {
@@ -479,7 +477,7 @@ public sealed class CodexAccountsCoordinator : IAsyncDisposable
         CancellationToken cancellationToken)
     {
         var toDispose = new List<AccountRuntime>();
-        await _resultGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        await _configurationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             PendingSnapshot[] results = pendingResults
@@ -509,13 +507,13 @@ public sealed class CodexAccountsCoordinator : IAsyncDisposable
             foreach (PendingSnapshot result in results)
             {
                 if (!duplicateIds.Contains(result.Runtime.Account.Id) &&
-                    IsCurrent(result.Runtime))
+                    IsCurrent(result.Runtime) && result.Runtime.IsLatest(result))
                     Publish(result.Runtime.Account, result.Snapshot);
             }
         }
         finally
         {
-            _resultGate.Release();
+            _configurationGate.Release();
             await Task.WhenAll(toDispose.Select(runtime => runtime.DisposeAfterRefreshAsync(cancellationToken).AsTask()))
                 .ConfigureAwait(false);
         }
@@ -566,25 +564,23 @@ public sealed class CodexAccountsCoordinator : IAsyncDisposable
             _lifetime.Token);
     }
 
-    private Task RecoverHomeAccountsAsync(CancellationToken cancellationToken)
+    private async Task RecoverHomeAccountsAsync(CancellationToken cancellationToken)
     {
-        BlockedAccount[] candidates = OrderedBlocked()
-            .Where(blocked => blocked.Reason == "CODEX_HOME_UNAVAILABLE" &&
-                blocked.Configuration.CodexHomePath is { } home &&
-                Directory.Exists(home))
-            .ToArray();
-        foreach (BlockedAccount blocked in candidates)
+        await _configurationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (!_blockedAccounts.TryRemove(blocked.Account.Id, out _))
-                continue;
-            _runtimes[blocked.Account.Id] = CreateRuntime(
-                blocked.Account,
-                blocked.Configuration,
-                _clientFactory(blocked.Configuration),
-                blocked.Generation);
+            foreach (BlockedAccount blocked in OrderedBlocked())
+            {
+                if (blocked.Reason != "CODEX_HOME_UNAVAILABLE" ||
+                    blocked.Configuration.CodexHomePath is not { } home || !Directory.Exists(home))
+                    continue;
+                cancellationToken.ThrowIfCancellationRequested();
+                _runtimes[blocked.Account.Id] = CreateRuntime(
+                    blocked.Account, blocked.Configuration, _clientFactory(blocked.Configuration), blocked.Generation);
+                _blockedAccounts.TryRemove(blocked.Account.Id, out _);
+            }
         }
-        return Task.CompletedTask;
+        finally { _configurationGate.Release(); }
     }
 
     private async Task ProbeDuplicateAccountsAsync(
@@ -594,103 +590,66 @@ public sealed class CodexAccountsCoordinator : IAsyncDisposable
         await _probeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            var requestedIds = new HashSet<string>(
-                accountIds,
-                StringComparer.OrdinalIgnoreCase);
-            var emailOwners = OrderedRuntimes()
-                .Where(runtime => runtime.IdentityEmail is not null)
-                .ToDictionary(
-                    runtime => runtime.IdentityEmail!,
-                    runtime => runtime,
-                    StringComparer.OrdinalIgnoreCase);
-            var order = _accountOrder
-                .Select((id, index) => (id, index))
-                .ToDictionary(pair => pair.id, pair => pair.index, StringComparer.OrdinalIgnoreCase);
+            var requestedIds = new HashSet<string>(accountIds, StringComparer.OrdinalIgnoreCase);
             foreach (BlockedAccount blocked in OrderedBlocked().Where(
-                blocked => blocked.Reason == "DUPLICATE_ACCOUNT" &&
-                    requestedIds.Contains(blocked.Account.Id)))
+                blocked => blocked.Reason == "DUPLICATE_ACCOUNT" && requestedIds.Contains(blocked.Account.Id)))
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                if (!_blockedAccounts.TryGetValue(
-                    blocked.Account.Id,
-                    out BlockedAccount? currentBlocked) ||
-                    currentBlocked != blocked)
-                    continue;
-
+                if (!IsCurrent(blocked)) continue;
                 CodexUsageClient client = _clientFactory(blocked.Configuration);
                 bool promoted = false;
+                AccountRuntime? displaced = null;
                 try
                 {
-                    CodexAccountReadResult result = await client
-                        .ReadAccountAsync(cancellationToken)
-                        .ConfigureAwait(false);
-                    string? email = result.Identity.Email;
-                    bool uncertain = email is null &&
-                        result.Snapshot.Reason is "RPC_TIMEOUT" or "RPC_FAILURE";
-                    if (uncertain)
+                    // Never hold the configuration gate across RPC. A disabled or replaced row
+                    // must not be resurrected when this probe eventually completes.
+                    CodexAccountReadResult result = await client.ReadAccountAsync(cancellationToken).ConfigureAwait(false);
+                    await _configurationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                    try
                     {
-                        PublishUnavailable(blocked.Account, "DUPLICATE_ACCOUNT");
-                        continue;
-                    }
+                        if (!IsCurrent(blocked)) continue;
+                        string? email = result.Identity.Email;
+                        AccountRuntime? owner = email is null ? null : OrderedRuntimes().FirstOrDefault(
+                            runtime => string.Equals(runtime.IdentityEmail, email, StringComparison.OrdinalIgnoreCase));
+                        if ((email is null && result.Snapshot.Reason is "RPC_TIMEOUT" or "RPC_FAILURE") ||
+                            (owner is not null && IsEarlier(owner.Account.Id, blocked.Account.Id)))
+                        {
+                            PublishUnavailable(blocked.Account, "DUPLICATE_ACCOUNT");
+                            continue;
+                        }
 
-                    AccountRuntime? owner = null;
-                    if (email is not null)
-                        emailOwners.TryGetValue(email, out owner);
-                    int blockedIndex = order.GetValueOrDefault(
-                        blocked.Account.Id,
-                        int.MaxValue);
-                    int ownerIndex = owner is null
-                        ? int.MaxValue
-                        : order.GetValueOrDefault(owner.Account.Id, int.MaxValue);
-                    if (owner is not null && ownerIndex < blockedIndex)
-                    {
-                        PublishUnavailable(blocked.Account, "DUPLICATE_ACCOUNT");
-                        continue;
+                        var runtime = CreateRuntime(blocked.Account, blocked.Configuration, client, blocked.Generation);
+                        runtime.IdentityEmail = email;
+                        UsageSnapshot snapshot = RecordRead(runtime, result.Snapshot, _timeProvider.GetUtcNow());
+                        _runtimes[blocked.Account.Id] = runtime;
+                        _blockedAccounts.TryRemove(blocked.Account.Id, out _);
+                        promoted = true;
+                        if (owner is not null && _runtimes.TryRemove(owner.Account.Id, out displaced))
+                        {
+                            _blockedAccounts[owner.Account.Id] = new(
+                                owner.Account, owner.Configuration, "DUPLICATE_ACCOUNT", owner.Generation);
+                            PublishUnavailable(owner.Account, "DUPLICATE_ACCOUNT");
+                        }
+                        Publish(blocked.Account, snapshot);
                     }
-
-                    var runtime = CreateRuntime(
-                        blocked.Account,
-                        blocked.Configuration,
-                        client,
-                        blocked.Generation);
-                    runtime.IdentityEmail = email;
-                    if (result.Snapshot.Availability == UsageAvailability.Available)
-                    {
-                        runtime.LastGood = result.Snapshot;
-                        runtime.LastSuccessfulReadAt = _timeProvider.GetUtcNow();
-                    }
-                    _runtimes[blocked.Account.Id] = runtime;
-                    _blockedAccounts.TryRemove(blocked.Account.Id, out _);
-                    promoted = true;
-                    if (email is not null)
-                        emailOwners[email] = runtime;
-                    Publish(blocked.Account, NormalizeFailure(runtime, result.Snapshot));
-
-                    if (owner is not null &&
-                        _runtimes.TryRemove(owner.Account.Id, out AccountRuntime? removedOwner) &&
-                        ReferenceEquals(owner, removedOwner))
-                    {
-                        _blockedAccounts[owner.Account.Id] = new(
-                            owner.Account,
-                            owner.Configuration,
-                            "DUPLICATE_ACCOUNT",
-                            owner.Generation);
-                        PublishUnavailable(owner.Account, "DUPLICATE_ACCOUNT");
-                        await owner.DisposeAsync().ConfigureAwait(false);
-                    }
+                    finally { _configurationGate.Release(); }
                 }
                 finally
                 {
-                    if (!promoted)
-                        await client.DisposeAsync().ConfigureAwait(false);
+                    if (!promoted) await client.DisposeAsync().ConfigureAwait(false);
+                    if (displaced is not null) await displaced.DisposeAsync().ConfigureAwait(false);
                 }
             }
         }
-        finally
-        {
-            _probeGate.Release();
-        }
+        finally { _probeGate.Release(); }
     }
+
+    private bool IsCurrent(BlockedAccount blocked) =>
+        _blockedAccounts.TryGetValue(blocked.Account.Id, out var current) && ReferenceEquals(blocked, current);
+
+    private bool IsEarlier(string first, string second) =>
+        _accountOrder.TakeWhile(id => !string.Equals(id, second, StringComparison.OrdinalIgnoreCase))
+            .Contains(first, StringComparer.OrdinalIgnoreCase);
 
     private AccountRuntime CreateRuntime(
         CodexAccountSettings account,
@@ -778,14 +737,14 @@ public sealed class CodexAccountsCoordinator : IAsyncDisposable
             .ConfigureAwait(false);
         _configurationGate.Dispose();
         _configurationChanged.Dispose();
-        _resultGate.Dispose();
         _probeGate.Dispose();
         _lifetime.Dispose();
     }
 
     private sealed record PendingSnapshot(
         AccountRuntime Runtime,
-        UsageSnapshot Snapshot);
+        UsageSnapshot Snapshot,
+        long ReadSequence);
 
     private sealed record BlockedAccount(
         CodexAccountSettings Account,
@@ -824,7 +783,12 @@ public sealed class CodexAccountsCoordinator : IAsyncDisposable
         public CodexClientConfiguration Configuration { get; }
         public CodexUsageClient Client { get; private set; }
         public SemaphoreSlim Gate { get; } = new(1, 1);
-        public UsageSnapshot? LastGood { get; set; }
+        // A batch may wait for a slower peer while a notification completes a newer read.
+        private long _lastRead;
+        public PendingSnapshot CompleteRead(UsageSnapshot snapshot) =>
+            new(this, snapshot, Interlocked.Increment(ref _lastRead));
+        public bool IsLatest(PendingSnapshot result) => result.ReadSequence == Volatile.Read(ref _lastRead);
+
         public DateTimeOffset? LastSuccessfulAt { get; set; }
         public DateTimeOffset? LastSuccessfulReadAt { get; set; }
         public string? IdentityEmail { get; set; }

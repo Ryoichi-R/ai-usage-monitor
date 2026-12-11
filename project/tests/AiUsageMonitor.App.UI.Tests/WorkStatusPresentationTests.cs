@@ -14,6 +14,36 @@ namespace AiUsageMonitor.App.UI.Tests;
 public sealed partial class WorkStatusPresentationTests
 {
     [Fact]
+    public async Task UnexpectedPollFailureKeepsSnapshotAndRecoversOnNextPoll()
+    {
+        string root = WorkStatusTestDirectory.Create("work-unexpected");
+        try
+        {
+            var now = DateTimeOffset.UtcNow;
+            WorkStatusCollector.WriteEvent(root, new(1, "start", WorkProvider.CodexDesktop, "s", "t", WorkEventKind.Started, now, true));
+            bool fail = false;
+            var reasons = new List<string>();
+            await using var runtime = new WorkStatusRuntime(root, (reason, _) => reasons.Add(reason),
+                (_, _) => fail ? throw new InvalidOperationException("unexpected") : new Dictionary<string, DateTimeOffset>());
+            WorkStatusViewSnapshot first = await runtime.PollAsync(CancellationToken.None, observeClaude: true);
+            Assert.Null(first.Problem);
+
+            fail = true;
+            WorkStatusViewSnapshot failed = await runtime.PollAsync(CancellationToken.None, observeClaude: true);
+            Assert.NotNull(failed.Problem);
+            Assert.Null(runtime.ClaudeBusySince);
+            Assert.Equal(WorkSessionState.Running, Assert.Single(failed.Model.Sessions).State);
+            Assert.Contains("work-status-poll-unexpected", reasons);
+
+            fail = false;
+            WorkStatusViewSnapshot recovered = await runtime.PollAsync(CancellationToken.None, observeClaude: true);
+            Assert.Null(recovered.Problem);
+            Assert.NotNull(runtime.ClaudeBusySince);
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [Fact]
     public async Task UnreadableEventKeepsBothProvidersUnknownAndWarnedUntilRemoved()
     {
         string root = WorkStatusTestDirectory.Create("work-read-warning");

@@ -4,6 +4,7 @@ using AiUsageMonitor.App.UI.ViewModels;
 using AiUsageMonitor.App.UI.Views;
 using AiUsageMonitor.Claude.Acquisition;
 using AiUsageMonitor.Claude.Transport;
+using AiUsageMonitor.Claude.Usage;
 using AiUsageMonitor.Codex.Runtime;
 using AiUsageMonitor.Core.Settings;
 using AiUsageMonitor.Core.Usage;
@@ -39,6 +40,7 @@ public sealed class WidgetHost : IAsyncDisposable
     private IWidgetLayerController? _layer;
     private BackgroundLayerCoordinator? _background;
     private CodexAccountsCoordinator? _codexCoordinator;
+    private long _minimumCodexGeneration;
     private IClaudeUsageListener? _claudeListener;
     private WorkStatusRuntime? _workRuntime;
     private Task? _workPollTask;
@@ -46,6 +48,7 @@ public sealed class WidgetHost : IAsyncDisposable
     private WorkStatusSetupWindow? _workSetupWindow;
     private Task? _codexPollTask;
     private Task? _claudePollTask;
+    private ITimer? _claudeExpiryTimer;
     private IAsyncDisposable? _powerResumeMonitor;
     private TrayIcon? _tray;
     private readonly List<(WorkStatusRowViewModel Row, NativeMenuItem Item)> _workNoticeItems = [];
@@ -58,8 +61,8 @@ public sealed class WidgetHost : IAsyncDisposable
     private bool _repositioning;
     private bool _layerDegraded;
     private bool _layerAttached;
-    private bool _restoringInitialPlacement = true;
-    private InformationGeometry? _initialPlacementGeometry;
+    private bool _restoringPlacement = true;
+    private readonly PlacementSettlement _placementSettlement = new();
     private readonly FullScreenVisibilityState _fullScreen = new();
     private readonly long _startedTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
     private ITimer? _fullScreenTimer;
@@ -117,7 +120,7 @@ public sealed class WidgetHost : IAsyncDisposable
         _settings = await _store.LoadAsync(_lifetime.Token);
         if (_services.WorkStatusOnly)
             _settings = _settings with { ShowCodexUsage = false, ShowClaudeUsage = false, ShowCodexWorkStatus = true, ShowClaudeWorkStatus = true, ClickThrough = false };
-        _viewModel = new UsageViewModel
+        _viewModel = new UsageViewModel(() => _claudeSchedule.Now)
         {
             ShowCodex = !_services.WorkStatusOnly && CodexFeaturesEnabled(),
             ShowClaude = _settings.ShowClaudeUsage,
@@ -150,7 +153,7 @@ public sealed class WidgetHost : IAsyncDisposable
             // A press or cancelled drag must not convert a preset into a custom placement.
             if (_window.Position != moveOrigin)
             {
-                _restoringInitialPlacement = false;
+                _restoringPlacement = false;
                 _positionSaveTask = Task.WhenAll(_positionSaveTask, SaveUserPositionAsync());
             }
             EvaluateFullScreen(periodic: false);
@@ -193,13 +196,14 @@ public sealed class WidgetHost : IAsyncDisposable
         ConfigureClaude();
         ApplyStartupSetting();
         _powerResumeMonitor = _services.StartPowerResumeMonitor?.Invoke(_claudeSchedule.RequestResume);
+        // Work hooks are independent of CLI startup and must not wait for the first usage read.
+        _workPollTask = PollWorkStatusAsync(_lifetime.Token);
         await RefreshAsync(_lifetime.Token);
         // Opened runs before the initial layout and provider-dependent height settle.
         // Keep applying the saved intent until that first refresh has been laid out.
-        Dispatcher.UIThread.Post(CompleteInitialPlacement, DispatcherPriority.Background);
+        Dispatcher.UIThread.Post(() => CompletePlacement(startup: true), DispatcherPriority.Background);
         _codexPollTask = _codexCoordinator.RunPeriodicPollingAsync(_lifetime.Token);
         _claudePollTask = PollClaudeAsync(_lifetime.Token);
-        _workPollTask = PollWorkStatusAsync(_lifetime.Token);
         if (isFirstRun && !_services.WorkStatusOnly) ShowWelcome();
         Started?.Invoke();
     }
@@ -424,22 +428,36 @@ public sealed class WidgetHost : IAsyncDisposable
 
     // ---- 配置・層 ----
 
-    private void CompleteInitialPlacement()
+    private void RestoreCustomPlacementAfterResize()
     {
-        if (_disposed != 0 || _window is null || !_restoringInitialPlacement) return;
+        if (_settings.PlacementMode != PlacementMode.Custom || _restoringPlacement) return;
+        _restoringPlacement = true;
+        _placementSettlement.Reset();
+        Dispatcher.UIThread.Post(() => CompletePlacement(startup: false), DispatcherPriority.Background);
+    }
+
+    private void CompletePlacement(bool startup)
+    {
+        if (_disposed != 0 || _window is null || !_restoringPlacement) return;
         _window.UpdateLayout();
         Reposition(true);
-        InformationGeometry geometry = _window.GetInformationGeometry();
-        if (_initialPlacementGeometry != geometry)
+        // SizeToContent and scroll guidance may invalidate one another's layout.
+        // Finish only after the geometry stays unchanged across layout passes, and stop
+        // re-applying the saved position if the layout keeps alternating.
+        switch (_placementSettlement.Observe(_window.GetInformationGeometry()))
         {
-            // SizeToContent and scroll guidance may invalidate one another's layout.
-            // Finish only after the geometry stays unchanged across layout passes.
-            _initialPlacementGeometry = geometry;
-            Dispatcher.UIThread.Post(CompleteInitialPlacement, DispatcherPriority.Background);
-            return;
+            case PlacementSettleResult.Continue:
+                Dispatcher.UIThread.Post(() => CompletePlacement(startup), DispatcherPriority.Background);
+                return;
+            case PlacementSettleResult.Unsettled:
+                _restoringPlacement = false;
+                RecordStartupPlacement(startup ? "placement-startup-unsettled" : "placement-resize-unsettled");
+                return;
+            default:
+                _restoringPlacement = false;
+                if (startup) RecordStartupPlacement("placement-startup-settled");
+                return;
         }
-        _restoringInitialPlacement = false;
-        RecordStartupPlacement("placement-startup-settled");
     }
 
     private void RecordStartupPlacement(string phase)
@@ -462,7 +480,7 @@ public sealed class WidgetHost : IAsyncDisposable
         {
             ScreenInfo screen;
             PixelPoint position;
-            if (fullApply || _restoringInitialPlacement || _settings.PlacementMode == PlacementMode.Preset)
+            if (fullApply || _restoringPlacement || _settings.PlacementMode == PlacementMode.Preset)
             {
                 screen = WidgetScreenPlacement.SelectScreen(screens, _settings.MonitorDeviceName, _settings.MonitorStableId)!.Value;
                 _window.SetWorkAreaHeight(screen.DipWorkArea.Height);
@@ -676,6 +694,7 @@ public sealed class WidgetHost : IAsyncDisposable
         }
         _window.ApplySettings(_settings, reposition: true);
         ApplyLayer();
+        RestoreCustomPlacementAfterResize();
         UpdateDisplayModeChecks();
     }
 
@@ -689,7 +708,8 @@ public sealed class WidgetHost : IAsyncDisposable
             _settingsWindow.Activate();
             return;
         }
-        bool wasClaudeEnabled = _settings.ShowClaudeUsage;
+        AppSettings opened = _settings;
+        bool wasClaudeEnabled = opened.ShowClaudeUsage;
         bool setupOpenedFromDialog = false;
         MonitorChoice[] monitors = CollectScreens()
             .Select(screen => MonitorChoice.ForScreen(screen.DeviceName, screen.StableId, screen.IsPrimary))
@@ -729,17 +749,33 @@ public sealed class WidgetHost : IAsyncDisposable
         dialog.Closed += (_, _) =>
         {
             _settingsWindow = null;
-            if (_disposed == 0 && dialog.Saved) _ = ObserveSettingsActionAsync(ApplySavedSettingsAsync(dialog.Result, wasClaudeEnabled, setupOpenedFromDialog));
+            if (_disposed == 0 && dialog.Saved)
+                _ = ObserveSettingsActionAsync(ApplySavedSettingsAsync(dialog.Result, wasClaudeEnabled, setupOpenedFromDialog,
+                    preservePosition: !dialog.PlacementEdited, preserveMode: dialog.Result.DisplayMode == opened.DisplayMode));
         };
         _settingsWindow = dialog;
         dialog.Show();
         dialog.Activate();
     }
 
-    internal async Task ApplySavedSettingsAsync(AppSettings result, bool wasClaudeEnabled, bool setupOpenedFromDialog)
+    internal async Task ApplySavedSettingsAsync(AppSettings result, bool wasClaudeEnabled, bool setupOpenedFromDialog,
+        bool preservePosition = false, bool preserveMode = false)
     {
         if (_window is null || _store is null || _viewModel is null) return;
-        AppSettings edited = result;
+        AppSettings previous = _settings;
+        AppSettings Merge(AppSettings latest)
+        {
+            // Dragging and tray actions can commit changes while the non-modal editor is open.
+            previous = latest;
+            var edited = result with
+            {
+                ClaudeSetupCompleted = latest.ClaudeSetupCompleted,
+                DisplayMode = preserveMode ? latest.DisplayMode : result.DisplayMode,
+            };
+            return preservePosition && latest.PlacementMode == PlacementMode.Custom
+                ? PlacementSettingsComposer.UseCapturedPosition(edited, latest)
+                : edited;
+        }
         long? revision = null;
         DateTimeOffset anchor = default;
         void OnIntervalChanged()
@@ -747,7 +783,7 @@ public sealed class WidgetHost : IAsyncDisposable
             anchor = _claudeSchedule.Now;
             revision = _claudeSchedule.BeginIntervalChange();
         }
-        if (!await UpdateSettingsAsync(latest => edited with { ClaudeSetupCompleted = latest.ClaudeSetupCompleted }, OnIntervalChanged)) return;
+        if (!await UpdateSettingsAsync(Merge, OnIntervalChanged)) return;
         try
         {
             UpdateDisplayModeChecks();
@@ -758,9 +794,11 @@ public sealed class WidgetHost : IAsyncDisposable
             UpdateWorkStatus();
             _window.ApplySettings(_settings, reposition: true);
             ApplyLayer();
+            if (previous.UiScalePercent != _settings.UiScalePercent || previous.DisplayMode != _settings.DisplayMode)
+                RestoreCustomPlacementAfterResize();
             // 「常に手前」とは独立。保存成功時に監視の開始・停止と判定を行う。
             ApplyFullScreenSetting();
-            await ConfigureCodexAsync();
+            await ConfigureCodexAsync(previous);
             ConfigureClaude();
             ApplyStartupSetting();
             anchor = await RefreshAsync(_lifetime.Token, manual: true) ?? anchor;
@@ -818,11 +856,7 @@ public sealed class WidgetHost : IAsyncDisposable
 
         var window = new ClaudeSetupWindow(
             CurrentClaude,
-            _services.WorkStatusOnly ? null : () => _claudeRuntime.RefreshAsync(
-                ClaudeUsageAcquisitionMode.OfficialCliOnly,
-                manual: true,
-                DateTimeOffset.UtcNow,
-                _lifetime.Token),
+            _services.WorkStatusOnly ? null : () => _claudeRuntime.TestConnectionAsync(_claudeSchedule.Now, _lifetime.Token),
             _settings.ClaudeExecutablePath,
             _services.ClaudeWorkspace,
             _services.ShellOpener,
@@ -960,6 +994,7 @@ public sealed class WidgetHost : IAsyncDisposable
 
     private async Task<bool> RefreshClaudeAsync(bool resume, bool manual, CancellationToken cancellationToken)
     {
+        long generation = _claudeRuntime.Generation;
         bool enabled = _settings.ShowClaudeUsage && _claudeRuntime.IsConfigured;
         var mode = _settings.ClaudeUsageAcquisitionMode;
         try
@@ -972,6 +1007,11 @@ public sealed class WidgetHost : IAsyncDisposable
             }
             if (!enabled) return false;
             await _claudeRuntime.RefreshAsync(mode, manual, _claudeSchedule.Now, cancellationToken);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && !_claudeRuntime.IsCurrent(generation))
+        {
+            // Replacing a scheduled source cancels its read, not startup or the other pending providers.
+            return false;
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
@@ -1011,7 +1051,7 @@ public sealed class WidgetHost : IAsyncDisposable
     private bool CodexFeaturesEnabled() =>
         _settings.ShowCodexUsage || _settings.ShowAdditionalUsage || _settings.ShowCredits;
 
-    private async Task ConfigureCodexAsync()
+    private async Task ConfigureCodexAsync(AppSettings? previous = null)
     {
         if (_services.WorkStatusOnly) return;
         if (_codexCoordinator is null) return;
@@ -1023,8 +1063,34 @@ public sealed class WidgetHost : IAsyncDisposable
                     .Select(account => account with { Enabled = false })
                     .ToArray(),
             };
+        // The editor can already show the new name while ConfigureAsync is waiting for
+        // a previous publication to release its gate. Reject that publication immediately.
+        _minimumCodexGeneration = _codexCoordinator.ConfigurationGeneration + 1;
+        bool changed = previous is not null && CodexFeaturesEnabled() && InvalidateChangedCodexRows(previous);
         ConfigureCodexViewModels();
         await _codexCoordinator.ConfigureAsync(runtimeSettings, _services.CodexLifetimeGuardFactory, _services.CodexProcessLauncher, _lifetime.Token);
+        if (changed) _manualRefreshState.InvalidateCodexRead();
+    }
+
+    private bool InvalidateChangedCodexRows(AppSettings previous)
+    {
+        bool restart = !(previous.ShowCodexUsage || previous.ShowAdditionalUsage || previous.ShowCredits) ||
+            !CodexHomePathResolver.PathComparer.Equals(previous.CodexExecutablePath, _settings.CodexExecutablePath);
+        bool changed = false;
+        foreach (var account in _settings.CodexAccounts.Where(a => a.Enabled))
+        {
+            var old = previous.CodexAccounts.FirstOrDefault(a => string.Equals(a.Id, account.Id, StringComparison.OrdinalIgnoreCase));
+            if (!restart && old is { Enabled: true } && (!account.ShowInWidget || old.ShowInWidget) &&
+                CodexHomePathResolver.PathComparer.Equals(old.CodexHomePath, account.CodexHomePath))
+                continue;
+            changed = true;
+            var row = _viewModel!.CodexAccounts.FirstOrDefault(a => string.Equals(a.Id, account.Id, StringComparison.OrdinalIgnoreCase));
+            var usage = row?.Usage;
+            if (string.Equals(account.Id, CodexAccountSettings.DefaultAccountId, StringComparison.OrdinalIgnoreCase))
+                usage = _viewModel.Codex;
+            usage?.Apply(UsageSnapshot.Loading(UsageProvider.Codex, DateTimeOffset.UtcNow));
+        }
+        return changed;
     }
 
     private void ConfigureCodexViewModels() =>
@@ -1036,9 +1102,11 @@ public sealed class WidgetHost : IAsyncDisposable
 
     private void DispatchCodexSnapshot(CodexAccountSnapshot snapshot)
     {
+        long generation = _codexCoordinator!.ConfigurationGeneration;
         void Apply()
         {
-            if (_viewModel is null) return;
+            if (_disposed != 0 || _viewModel is null || generation < _minimumCodexGeneration ||
+                generation != _codexCoordinator.ConfigurationGeneration) return;
             _viewModel.Apply(snapshot);
             ConfigureCodexViewModels();
             _window?.RepositionAfterContentChange();
@@ -1058,10 +1126,12 @@ public sealed class WidgetHost : IAsyncDisposable
                 _services.ClaudeBridgePath,
                 TimeSpan.FromSeconds(_settings.StartupTimeoutSeconds),
                 _settings.ClaudeUsageAcquisitionMode);
+            long previousGeneration = _claudeRuntime.Generation;
             ClaudeRuntimeSnapshot current = _claudeRuntime.Configure(
                 configuration,
                 DateTimeOffset.UtcNow,
                 _settings.RefreshIntervalSeconds);
+            if (previousGeneration != current.Generation) _manualRefreshState.InvalidateClaudeRead();
             ApplyClaudeSnapshot(current);
             if (_claudeListener is null && _services.CreateClaudeListener is { } createListener)
             {
@@ -1083,6 +1153,8 @@ public sealed class WidgetHost : IAsyncDisposable
         }
         else
         {
+            _claudeSetupWindow?.Close();
+            StopClaudeExpiryTimer();
             _claudeRuntime.Disable();
             if (_claudeListener is { } listener)
             {
@@ -1100,10 +1172,47 @@ public sealed class WidgetHost : IAsyncDisposable
 
     private void ApplyClaudeSnapshot(ClaudeRuntimeSnapshot candidate)
     {
-        if (_viewModel is null || !_claudeRuntime.IsCurrent(candidate.Generation)) return;
+        if (_disposed != 0 || _viewModel is null || !_claudeRuntime.IsCurrent(candidate.Generation)) return;
+        StopClaudeExpiryTimer();
+        DateTimeOffset now = _claudeSchedule.Now;
+        if (!candidate.Snapshot.IsStale && (ClaudeExpiry(candidate) < now || candidate.Snapshot.Windows.Any(w => w.ResetsAt <= now)))
+            candidate = _claudeRuntime.Current(now);
+        ScheduleClaudeExpiry(candidate, now);
         UsageSnapshot display = _claudeRuntime.ForDisplay(candidate.Snapshot, _settings.ClaudeSetupCompleted);
         _viewModel.ApplyClaude(candidate with { Snapshot = display });
         _window?.RepositionAfterContentChange();
+    }
+
+    private void StopClaudeExpiryTimer()
+    {
+        _claudeExpiryTimer?.Dispose();
+        _claudeExpiryTimer = null;
+    }
+
+    private static DateTimeOffset? ClaudeExpiry(ClaudeRuntimeSnapshot candidate) =>
+        candidate.Selection.FreshnessKind == ClaudeUsageFreshnessKind.StatusLineReceipt
+            ? candidate.Snapshot.ReceivedAt + ClaudeUsageFreshnessPolicy.PassiveTtl
+            : candidate.Selection.CliObservationExpiresAt;
+
+    // Re-evaluate the cached observation at a reset or freshness boundary. This must not
+    // start another CLI process, change retry deadlines, or depend on the next receipt.
+    private void ScheduleClaudeExpiry(ClaudeRuntimeSnapshot candidate, DateTimeOffset now)
+    {
+        if (candidate.Snapshot.Windows.Count == 0) return;
+        DateTimeOffset? expires = ClaudeExpiry(candidate);
+        if (expires < now) return;
+        DateTimeOffset? reset = candidate.Snapshot.Windows.Select(w => w.ResetsAt).Where(at => at > now).Min();
+        DateTimeOffset? due = expires?.AddMilliseconds(1);
+        if (due is null || reset < due) due = reset;
+        if (due is null) return;
+
+        ITimer? timer = null;
+        timer = _services.PollTime.CreateTimer(_ => Dispatcher.UIThread.Post(() =>
+        {
+            if (_disposed != 0 || !ReferenceEquals(timer, _claudeExpiryTimer)) return;
+            ApplyClaudeSnapshot(_claudeRuntime.Current(_claudeSchedule.Now));
+        }), null, due.Value - now, Timeout.InfiniteTimeSpan);
+        _claudeExpiryTimer = timer;
     }
 
     private UsageSnapshot CurrentClaude()
@@ -1184,6 +1293,7 @@ public sealed class WidgetHost : IAsyncDisposable
         StopFullScreenTimer();
         _trayOpenedSubscription?.Dispose();
         _trayCommand = null;
+        StopClaudeExpiryTimer();
         _lifetime.Cancel();
         if (_powerResumeMonitor is not null) await _powerResumeMonitor.DisposeAsync();
         _claudeRuntime.Disable();

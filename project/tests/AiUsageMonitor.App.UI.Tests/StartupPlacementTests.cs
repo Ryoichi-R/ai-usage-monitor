@@ -59,6 +59,25 @@ public sealed class StartupPlacementTests
     }
 
     [AvaloniaFact]
+    public async Task ScaleChangeUsesNewHeightForSavedCustomFractions()
+    {
+        var source = new DelayedSource();
+        source.Completion.SetResult(AvailableObservation());
+        await using var fixture = await Fixture.CreateAsync(WidgetDisplayMode.Standard, 100, source);
+        var host = fixture.Host;
+        await host.StartAsync();
+        MainWindowTestSupport.Settle(host.Window!);
+        await host.ApplySavedSettingsAsync(host.Settings with
+        {
+            CustomLeftFraction = 0.5,
+            CustomTopFraction = 0.5,
+            UiScalePercent = 150,
+        }, true, false);
+        MainWindowTestSupport.Settle(host.Window!);
+        Assert.Equal(ExpectedPosition(host), host.Window!.Position);
+    }
+
+    [AvaloniaFact]
     public async Task LaterContentShrinkKeepsCustomTopLeft()
     {
         var source = new DelayedSource();

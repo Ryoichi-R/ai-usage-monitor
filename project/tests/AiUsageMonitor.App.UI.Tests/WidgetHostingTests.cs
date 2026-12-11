@@ -61,24 +61,332 @@ public sealed class WidgetHostingTests
         }
     }
 
-    private static WidgetHostServices SettingsTestServices(TestPaths paths, string root, SuccessfulSource source,
-        TimeProvider? clock = null, Func<Action, IAsyncDisposable>? monitor = null, Action<string, Exception?>? diagnostic = null) => new()
+    private static WidgetHostServices SettingsTestServices(TestPaths paths, string root, IClaudeUsageSource source,
+        TimeProvider? clock = null, Func<Action, IAsyncDisposable>? monitor = null, Action<string, Exception?>? diagnostic = null,
+        FakeListener? listener = null, IClaudeUsageSource? officialSource = null) => new()
         {
             AppPaths = paths,
             Startup = new FakeStartup(),
             ShellOpener = new FakeShell(),
             CreateLayerController = () => new FakeLayer(),
             ClaudeWorkspace = new AppPathClaudeWorkspace(paths),
-            ClaudeSourceFactory = _ => source,
+            ClaudeSourceFactory = config => config.AcquisitionMode == ClaudeUsageAcquisitionMode.OfficialCliOnly
+                ? officialSource ?? source : source,
             ClaudeBridgePath = Path.Combine(root, "bridge"),
             ReadmePath = Path.Combine(root, "README.md"),
             UserProfile = root,
             InheritedCodexHome = null,
+            CreateClaudeListener = listener is null ? null : () => listener,
             PollTime = clock ?? TimeProvider.System,
             PollRandom = () => 0.5,
             StartPowerResumeMonitor = monitor,
             Diagnostic = diagnostic ?? ((_, _) => { }),
         };
+
+    [AvaloniaTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task EditorPreservesConcurrentDragUnlessPositionWasEdited(bool reset)
+    {
+        string root = WorkStatusTestDirectory.Create("editor-drag");
+        var paths = new TestPaths(root);
+        using var store = new FileSystemSettingsStore(paths.SettingsFilePath);
+        await store.SaveAsync(new AppSettings { ShowCodexUsage = false, ClickThrough = false });
+        await using var host = new WidgetHost(SettingsTestServices(paths, root, new SuccessfulSource()), () => { });
+        await host.StartAsync();
+        var window = host.Window!;
+        MainWindowTestSupport.Settle(window);
+        host.ShowSettings();
+        var dialog = host.OpenSettingsWindow!;
+        Assert.True(window.TryBeginUserMove());
+        window.Position = new PixelPoint(300, 300);
+        window.CompleteUserMove();
+        await WaitForAsync(() => host.Settings.PlacementMode == PlacementMode.Custom);
+        var moved = host.Settings;
+        await host.ApplyDisplayModeAsync(WidgetDisplayMode.Compact);
+        if (reset) dialog.ResetPosition();
+        dialog.RefreshBox.Text = "600";
+        dialog.Save();
+        await WaitForAsync(() => host.Settings.RefreshIntervalSeconds == 600);
+        var saved = await store.LoadAsync();
+        Assert.Equal(WidgetDisplayMode.Compact, saved.DisplayMode);
+        Assert.Equal(reset ? PlacementMode.Preset : PlacementMode.Custom, saved.PlacementMode);
+        Assert.Equal(reset ? null : moved.CustomLeftFraction, saved.CustomLeftFraction);
+        Assert.Equal(reset ? null : moved.CustomTopFraction, saved.CustomTopFraction);
+    }
+
+    [AvaloniaFact]
+    public async Task DisablingClaudeDuringFirstReadDoesNotCancelStartup()
+    {
+        string root = WorkStatusTestDirectory.Create("disable-on-start");
+        var paths = new TestPaths(root);
+        using var store = new FileSystemSettingsStore(paths.SettingsFilePath);
+        await store.SaveAsync(new AppSettings { ShowCodexUsage = false, ShowCodexWorkStatus = true, ShowClaudeUsage = true });
+        var source = new CancellableAttempt(1);
+        await using var host = new WidgetHost(SettingsTestServices(paths, root, source), () => { });
+        bool started = false;
+        host.Started += () => started = true;
+        Task starting = host.StartAsync();
+        await source.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        Task saving = host.ApplySavedSettingsAsync(host.Settings with { ShowClaudeUsage = false }, true, false);
+        await Task.WhenAll(starting, saving).WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        Assert.True(source.Release.Task.IsCanceled);
+        Assert.True(started);
+        Assert.False(host.ViewModel!.ShowClaude);
+    }
+
+    [AvaloniaFact]
+    public async Task DisablingClaudeClosesSetupAndCancelsLateTestClicks()
+    {
+        string root = WorkStatusTestDirectory.Create("disable-setup");
+        var paths = new TestPaths(root);
+        using var store = new FileSystemSettingsStore(paths.SettingsFilePath);
+        await store.SaveAsync(new AppSettings { ShowCodexUsage = false, ShowClaudeUsage = true });
+        var source = new SuccessfulSource();
+        await using var host = new WidgetHost(SettingsTestServices(paths, root, source), () => { });
+        await host.StartAsync();
+        host.ShowClaudeSetup();
+        var dialog = host.OpenClaudeSetupWindow!;
+        await host.ApplySavedSettingsAsync(host.Settings with { ShowClaudeUsage = false }, true, false);
+        Assert.Null(host.OpenClaudeSetupWindow);
+        Assert.False(dialog.IsVisible);
+        await dialog.TestConnectionAsync();
+        Assert.Equal(1, source.Attempts);
+        Assert.False(host.Settings.ClaudeSetupCompleted);
+    }
+
+    [AvaloniaFact]
+    public async Task OfficialOnlyTestFailureCannotUseRetainedSuccessToCompleteSetup()
+    {
+        string root = WorkStatusTestDirectory.Create("official-setup");
+        var paths = new TestPaths(root);
+        using var store = new FileSystemSettingsStore(paths.SettingsFilePath);
+        await store.SaveAsync(new AppSettings
+        {
+            ShowCodexUsage = false,
+            ShowClaudeUsage = true,
+            ClaudeUsageAcquisitionMode = ClaudeUsageAcquisitionMode.OfficialCliOnly,
+        });
+        var source = new SuccessfulSource(failAt: 2);
+        await using var host = new WidgetHost(SettingsTestServices(paths, root, source), () => { });
+        await host.StartAsync();
+        host.ShowClaudeSetup();
+        var dialog = host.OpenClaudeSetupWindow!;
+        bool succeeded = false;
+        dialog.SetupSucceeded += () => succeeded = true;
+        await dialog.TestConnectionAsync();
+        Assert.Equal(2, source.Attempts);
+        Assert.Contains("CLI_TIMEOUT", dialog.ActionMessageText.Text);
+        Assert.False(succeeded);
+        Assert.False((await store.LoadAsync()).ClaudeSetupCompleted);
+        Assert.NotEmpty(host.ViewModel!.Claude.Rows);
+    }
+
+    [AvaloniaTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SavingNewClaudeModeRefreshesReplacementOnceEvenIfOldReadIsBusy(bool cancel)
+    {
+        string root = WorkStatusTestDirectory.Create("change-mode");
+        var paths = new TestPaths(root);
+        using var store = new FileSystemSettingsStore(paths.SettingsFilePath);
+        await store.SaveAsync(new AppSettings { ShowCodexUsage = false, ShowClaudeUsage = true });
+        DelayedAttempt old = cancel ? new CancellableAttempt(2) : new DelayedAttempt(2);
+        var next = new SuccessfulSource();
+        await using var host = new WidgetHost(SettingsTestServices(paths, root, old, officialSource: next), () => { });
+        await host.StartAsync();
+        Task reading = host.RequestRefreshAsync();
+        await old.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        Task saving = host.ApplySavedSettingsAsync(host.Settings with
+        {
+            ClaudeUsageAcquisitionMode = ClaudeUsageAcquisitionMode.OfficialCliOnly,
+        }, true, false);
+        try { await WaitForAsync(() => host.Settings.ClaudeUsageAcquisitionMode == ClaudeUsageAcquisitionMode.OfficialCliOnly); }
+        finally { old.Release.TrySetResult(); }
+        await Task.WhenAll(reading, saving);
+        Assert.Equal(cancel, old.Release.Task.IsCanceled);
+        Assert.Equal(1, next.Attempts);
+        Assert.Equal(2, host.ViewModel!.Claude.Rows.Count);
+    }
+
+    private sealed class CancellableAttempt(int delayAttempt) : DelayedAttempt(delayAttempt), IClaudeScheduledUsageSource
+    {
+        public DateTimeOffset? NextAttemptAt => null;
+        public event Action<UsageSnapshot>? ProgressChanged { add { } remove { } }
+        public void Cancel() => Release.TrySetCanceled();
+        public void ResetRetry() { }
+        public void Recheck(bool releaseSafety) { }
+        public string DescribeStop() => string.Empty;
+    }
+
+    [AvaloniaFact]
+    public async Task MoneyCardsHideImmediatelyWhenSavingDuringClaudeRead()
+    {
+        string root = WorkStatusTestDirectory.Create("hide-balance");
+        var paths = new TestPaths(root);
+        using var store = new FileSystemSettingsStore(paths.SettingsFilePath);
+        await store.SaveAsync(new AppSettings
+        {
+            ShowClaudeUsage = true,
+            ShowCredits = true,
+            ShowAdditionalUsage = true,
+            CodexMonetarySettingsInitialized = true,
+            CodexAccounts = [new() { Id = "a", CodexHomePath = Directory.CreateDirectory(Path.Combine(root, "notification-switch-account-a")).FullName }],
+            CodexExecutablePath = FakeExecutableLocator.FindCodexFakeAppServer(),
+        });
+        var source = new DelayedAttempt(2);
+        await using var host = new WidgetHost(SettingsTestServices(paths, root, source), () => { });
+        await host.StartAsync();
+        var usage = Assert.Single(host.ViewModel!.CodexAccounts).Usage;
+        await WaitForAsync(() => usage.Rows.Count == 1);
+        Assert.True(usage.CreditBalance.IsVisible);
+        Assert.True(usage.AdditionalUsage.IsVisible);
+        Task reading = host.RequestRefreshAsync();
+        await source.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        Task saving = host.ApplySavedSettingsAsync(host.Settings with { ShowCredits = false, ShowAdditionalUsage = false }, true, false);
+        try
+        {
+            await WaitForAsync(() => !usage.ShowCredits);
+            Assert.False(usage.CreditBalance.IsVisible);
+            Assert.False(usage.AdditionalUsage.IsVisible);
+            Assert.Single(usage.Rows);
+        }
+        finally { source.Release.TrySetResult(); }
+        await Task.WhenAll(reading, saving);
+    }
+
+    [AvaloniaFact]
+    public async Task ChangedCodexHomeClearsOldValueAndRefreshesAfterBusyClaude()
+    {
+        string root = WorkStatusTestDirectory.Create("switch-home");
+        var paths = new TestPaths(root);
+        var account = new CodexAccountSettings
+        {
+            Id = "one",
+            DisplayName = "A",
+            CodexHomePath = Directory.CreateDirectory(Path.Combine(root, "account-a")).FullName,
+        };
+        var replacement = account with
+        {
+            DisplayName = "B",
+            CodexHomePath = Directory.CreateDirectory(Path.Combine(root, "account-b")).FullName,
+        };
+        using var store = new FileSystemSettingsStore(paths.SettingsFilePath);
+        await store.SaveAsync(new AppSettings
+        {
+            ShowClaudeUsage = true,
+            ClaudeSetupCompleted = true,
+            CodexAccounts = [account],
+            CodexExecutablePath = FakeExecutableLocator.FindCodexFakeAppServer(),
+        });
+        var source = new DelayedAttempt(2);
+        await using var host = new WidgetHost(SettingsTestServices(paths, root, source), () => { });
+        await host.StartAsync();
+        var row = Assert.Single(host.ViewModel!.CodexAccounts);
+        await WaitForAsync(() => row.Usage.Rows.Count == 1);
+        Assert.Equal("75", row.Usage.Rows[0].Value);
+        Task manual = host.RequestRefreshAsync();
+        await source.Entered.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+        Task save = host.ApplySavedSettingsAsync(host.Settings with { CodexAccounts = [replacement] }, true, false);
+        try
+        {
+            await WaitForAsync(() => row.DisplayName == "B");
+            Assert.Empty(row.Usage.Rows);
+            Assert.False(row.Usage.IsFreshnessVisible);
+        }
+        finally { source.Release.TrySetResult(); }
+        await Task.WhenAll(manual, save);
+        await WaitForAsync(() => row.Usage.Rows.Count == 1);
+        Assert.Equal("30", row.Usage.Rows[0].Value);
+    }
+
+    [AvaloniaFact]
+    public async Task WorkHooksStartWhileInitialUsageReadIsPending()
+    {
+        string root = WorkStatusTestDirectory.Create("startup-hooks");
+        var paths = new TestPaths(root);
+        using var store = new FileSystemSettingsStore(paths.SettingsFilePath);
+        await store.SaveAsync(new AppSettings { ShowCodexUsage = false, ShowCodexWorkStatus = true, ShowClaudeUsage = true });
+        var source = new DelayedAttempt(1);
+        await using var host = new WidgetHost(SettingsTestServices(paths, root, source), () => { });
+        Task starting = host.StartAsync();
+        try
+        {
+            await source.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            WorkStatusCollector.WriteEvent(((IAppPathProvider)paths).WorkStatusDirectory,
+                new(1, "work", WorkProvider.CodexDesktop, "session", "turn", WorkEventKind.Started, DateTimeOffset.UtcNow, true));
+            await WaitForAsync(() => host.ViewModel!.WorkStatus.Rows[0].Status == "作業中 1");
+            Assert.False(starting.IsCompleted);
+        }
+        finally { source.Release.TrySetResult(); }
+        await starting;
+    }
+
+    private class DelayedAttempt(int delayAttempt) : IClaudeUsageSource
+    {
+        private int _attempts;
+        public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public async Task<ClaudeUsageObservation> RefreshAsync(CancellationToken cancellationToken)
+        {
+            if (++_attempts == delayAttempt)
+            {
+                Entered.TrySetResult();
+                await Release.Task.WaitAsync(TimeSpan.FromSeconds(10), cancellationToken);
+            }
+            return new(ClaudeUsageSourceKind.CliScreen, UsageSnapshot.Loading(UsageProvider.Claude, DateTimeOffset.UtcNow));
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task SetupKeepsPassiveSelectionAndResetExpiresWithoutPolling()
+    {
+        string root = WorkStatusTestDirectory.Create("passive-expiry");
+        var paths = new TestPaths(root);
+        using var store = new FileSystemSettingsStore(paths.SettingsFilePath);
+        await store.SaveAsync(new AppSettings
+        {
+            ShowCodexUsage = false,
+            ShowClaudeUsage = true,
+            RefreshIntervalSeconds = 900,
+            ClaudeUsageAcquisitionMode = ClaudeUsageAcquisitionMode.StatusLineOnly,
+        });
+        var listener = new FakeListener();
+        var clock = new ManualPollClock();
+        var source = new SuccessfulSource();
+        await using var host = new WidgetHost(SettingsTestServices(paths, root, source, clock, listener: listener), () => { });
+        await host.StartAsync();
+        host.ShowClaudeSetup();
+        await host.OpenClaudeSetupWindow!.TestConnectionAsync();
+        host.OpenClaudeSetupWindow.Close();
+        await WaitForAsync(() => host.Settings.ClaudeSetupCompleted);
+        DateTimeOffset now = clock.GetUtcNow();
+        var observation = UsageSnapshot.Loading(UsageProvider.Claude, now) with
+        {
+            Availability = UsageAvailability.Available,
+            LastSuccessfulAt = now,
+            Windows = [new(null, null, "five_hour", 50, 300, now.AddSeconds(5), null)],
+        };
+        listener.Publish(observation);
+        var rows = host.ViewModel!.Claude.Rows;
+        Assert.Equal("50", Assert.Single(rows).Value);
+        clock.Advance(TimeSpan.FromSeconds(5));
+        await WaitForAsync(() => rows.Count == 0);
+
+        // A new receipt with no reset still expires at the passive freshness limit.
+        now = clock.GetUtcNow();
+        listener.Publish(observation with
+        {
+            ReceivedAt = now,
+            TakenAt = now,
+            LastSuccessfulAt = now,
+            Windows = [observation.Windows[0] with { ResetsAt = null }],
+        });
+        Assert.Single(rows);
+        clock.Advance(TimeSpan.FromMinutes(10) + TimeSpan.FromSeconds(1));
+        await WaitForAsync(() => rows.Count == 0);
+        Assert.Equal(1, source.Attempts);
+    }
 
     [AvaloniaFact]
     public async Task CancelledEditorAndFailedSavePreserveCommittedSettings()
@@ -105,7 +413,7 @@ public sealed class WidgetHostingTests
         Assert.Contains("settings-save-failure", diagnostics);
     }
 
-    private sealed class SuccessfulSource : IClaudeUsageSource, IAsyncDisposable
+    private sealed class SuccessfulSource(int failAt = 0) : IClaudeUsageSource, IAsyncDisposable
     {
         public int Attempts { get; private set; }
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
@@ -113,6 +421,9 @@ public sealed class WidgetHostingTests
         {
             Attempts++;
             var now = DateTimeOffset.UtcNow;
+            if (Attempts == failAt)
+                return Task.FromResult(new ClaudeUsageObservation(ClaudeUsageSourceKind.CliScreen,
+                    UsageSnapshot.Loading(UsageProvider.Claude, now) with { Availability = UsageAvailability.Error, Reason = "CLI_TIMEOUT" }));
             return Task.FromResult(new ClaudeUsageObservation(ClaudeUsageSourceKind.CliScreen,
                 UsageSnapshot.Loading(UsageProvider.Claude, now) with
                 {
@@ -211,6 +522,10 @@ public sealed class WidgetHostingTests
         await host.StartAsync();
         await host.ApplySavedSettingsAsync(host.Settings with { RefreshIntervalSeconds = updated }, true, true);
         int baseline = source.Attempts;
+        // The scheduler resumes on a worker. Advancing the fake clock between its
+        // deadline calculation and timer registration would move the alarm forward.
+        DateTimeOffset due = clock.GetUtcNow().AddSeconds(updated);
+        await WaitForAsync(() => clock.HasAlarmAt(due));
         clock.Advance(TimeSpan.FromSeconds(updated - 1));
         await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
         Assert.Equal(baseline, source.Attempts);

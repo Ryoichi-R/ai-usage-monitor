@@ -19,6 +19,11 @@ internal sealed class ManualPollClock : TimeProvider
         }
     }
 
+    public bool HasAlarmAt(DateTimeOffset deadline)
+    {
+        lock (_sync) return _alarms.Any(alarm => alarm.Due == deadline);
+    }
+
     public void Advance(TimeSpan by)
     {
         Alarm[] due;

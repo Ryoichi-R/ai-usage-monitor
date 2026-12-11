@@ -55,6 +55,10 @@ public sealed class WorkStatusModel : IWorkStatusView
     public const int MaxEarlyConfirmations = 256;
     public static TimeSpan ConfirmationLifetime => TimeSpan.FromHours(24);
     public List<ShownQuestion> EarlyConfirmations { get; set; } = [];
+    // A stop can reach the spool before the matching start is readable. Keep only normalized
+    // terminal events, never end a different turn, and survive a restart between polls.
+    public const int MaxDeferredStops = 256;
+    public List<WorkStatusEvent> DeferredCodexStops { get; set; } = [];
     public HashSet<string> AnsweredQuestionIds { get; set; } = [];
     // Set once Codex has reported a shown asynchronous card. Without that evidence, unconfirmed cards are never retired.
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] public bool QuestionResultsObserved { get; set; }
@@ -87,6 +91,15 @@ public sealed class WorkStatusModel : IWorkStatusView
     {
         ArgumentNullException.ThrowIfNull(value);
         if (!Valid(value) || !ProcessedIds.Add(value.Id)) return false;
+        return ApplyAccepted(value);
+    }
+
+    public static bool IsCodexStop(WorkStatusEvent value) =>
+        value.Provider == WorkProvider.CodexDesktop && value.TurnId.Length != 0 &&
+        value.Kind is WorkEventKind.StopCandidate or WorkEventKind.Completed or WorkEventKind.Interrupted or WorkEventKind.Failed;
+
+    private bool ApplyAccepted(WorkStatusEvent value)
+    {
         int index = Sessions.FindIndex(s => s.Provider == value.Provider && s.SessionId == value.SessionId);
         WorkSession? previous = index >= 0 ? Sessions[index] : null;
         DateTimeOffset? lastOrdinaryPromptAt = previous?.LastOrdinaryPromptAt;
@@ -170,7 +183,18 @@ public sealed class WorkStatusModel : IWorkStatusView
                 };
             return true;
         }
-        if (!sameTurn && value.Kind != WorkEventKind.Started) return true;
+        if (!sameTurn && value.Kind != WorkEventKind.Started)
+        {
+            if (IsCodexStop(value))
+            {
+                int pending = DeferredCodexStops.FindIndex(e => e.SessionId == value.SessionId && e.TurnId == value.TurnId);
+                if (pending < 0) DeferredCodexStops.Add(value);
+                else if (IsLater(value, DeferredCodexStops[pending])) DeferredCodexStops[pending] = value;
+                if (DeferredCodexStops.Count > MaxDeferredStops)
+                    DeferredCodexStops.Remove(DeferredCodexStops.MinBy(e => e.At)!);
+            }
+            return true;
+        }
         // Uncorrelated Claude terminal hooks cannot safely close a newer generation.
         string turn = value.TurnId.Length > 0 ? value.TurnId :
             value.Kind == WorkEventKind.Started ? value.Id : previous?.TurnId ?? value.Id;
@@ -212,8 +236,18 @@ public sealed class WorkStatusModel : IWorkStatusView
             if (!AcknowledgedIds.Contains(id) && !Notices.Any(n => n.Id == id))
                 Notices.Add(new(id, value.Provider, value.SessionId, turn, state, value.At));
         }
+        if (value is { Provider: WorkProvider.CodexDesktop, Kind: WorkEventKind.Started } && DeferredCodexStops.Count > 0)
+        {
+            WorkStatusEvent? stop = DeferredCodexStops.Find(e => e.SessionId == value.SessionId && e.TurnId == value.TurnId);
+            DeferredCodexStops.RemoveAll(e => e.SessionId == value.SessionId &&
+                (e.TurnId == value.TurnId || !IsLater(e, value)));
+            if (stop is not null && IsLater(stop, value)) ApplyAccepted(stop);
+        }
         return true;
     }
+
+    private static bool IsLater(WorkStatusEvent first, WorkStatusEvent second) =>
+        first.At > second.At || first.At == second.At && first.Order > second.Order;
 
     public static bool IsClaudeQuestionWait(WorkSession session) =>
         session is { Provider: WorkProvider.ClaudeCode, State: WorkSessionState.Waiting, InputPending: true };
@@ -273,7 +307,8 @@ public sealed class WorkStatusModel : IWorkStatusView
     public bool HasExpiredRecords(DateTimeOffset now)
     {
         DateTimeOffset cutoff = now - Retention;
-        return Notices.Exists(n => n.At < cutoff) || Sessions.Exists(s => Expired(s, cutoff));
+        return Notices.Exists(n => n.At < cutoff) || Sessions.Exists(s => Expired(s, cutoff)) ||
+            DeferredCodexStops.Exists(e => e.At < cutoff);
     }
 
     /// <summary>
@@ -287,7 +322,7 @@ public sealed class WorkStatusModel : IWorkStatusView
         DateTimeOffset cutoff = now - Retention;
         var removed = Sessions.Where(s => Expired(s, cutoff)).Select(s => (s.Provider, s.SessionId)).ToHashSet();
         int changes = Sessions.RemoveAll(s => removed.Contains((s.Provider, s.SessionId))) +
-            Notices.RemoveAll(n => n.At < cutoff);
+            Notices.RemoveAll(n => n.At < cutoff) + DeferredCodexStops.RemoveAll(e => e.At < cutoff);
         if (removed.Count == 0) return changes > 0;
         var codexSessions = removed.Where(s => s.Provider == WorkProvider.CodexDesktop).Select(s => s.SessionId)
             .ToHashSet(StringComparer.Ordinal);

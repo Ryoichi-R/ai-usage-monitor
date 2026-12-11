@@ -44,6 +44,24 @@ public sealed class ClaudeUsageRuntimeTests
         Assert.Equal(25, configuredAgain.Snapshot.Windows.Single().UsedPercent);
     }
 
+    [Theory]
+    [InlineData(ClaudeUsageAcquisitionMode.StatusLineOnly)]
+    [InlineData(ClaudeUsageAcquisitionMode.Automatic)]
+    public async Task FailedSetupReportsCliErrorAndKeepsConfiguredPassiveSelection(ClaudeUsageAcquisitionMode mode)
+    {
+        var runtime = new ClaudeUsageRuntime(_ => new ThrowingSource());
+        runtime.Configure(new("claude", "bridge", TimeSpan.FromSeconds(30), mode), Now);
+        runtime.ObservePassive(Snapshot(35, Now));
+        var result = await runtime.RefreshAsync(ClaudeUsageAcquisitionMode.OfficialCliOnly, true,
+            Now.AddSeconds(1), TestContext.Current.CancellationToken);
+        Assert.Equal(UsageAvailability.Error, result.Availability);
+        runtime.ObservePassive(Snapshot(45, Now.AddSeconds(2)));
+        var current = runtime.Current(Now.AddSeconds(3));
+        Assert.Equal(ClaudeUsageSourceKind.StatusLinePassive, current.Selection.Source);
+        Assert.Equal(45, Assert.Single(current.Snapshot.Windows).UsedPercent);
+        await runtime.StopAsync();
+    }
+
     [Fact]
     public void ReconfiguredCoordinatorExposesExistingObservationWithoutRefreshingFreshness()
     {

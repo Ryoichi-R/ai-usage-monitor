@@ -25,6 +25,11 @@ internal sealed class ClaudeManualRefreshState
         return _completion!.Task;
     }
 
+    // A completed read belongs to the previous configuration. Do not let a joined
+    // settings save reuse it, even if the owner is still waiting on Claude.
+    public void InvalidateCodexRead() => _codexTaken = false;
+    public void InvalidateClaudeRead() => _claudeTaken = false;
+
     public UsageProvider? TakeNext()
     {
         if (_codexRequested && !_codexTaken) { _codexTaken = true; return UsageProvider.Codex; }

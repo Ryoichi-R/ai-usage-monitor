@@ -60,6 +60,16 @@ internal sealed class WorkStatusRuntime : IAsyncDisposable
             _current = new(_current.Model, "作業状態の取得・保存に失敗。未確認通知は保持しています。");
             Report("work-status-poll-failed", error);
         }
+        catch (Exception error) when (error is not OperationCanceledException)
+        {
+            // The host polls in a single loop. An unexpected failure must not end it and freeze
+            // the work status until restart; keep the last snapshot and retry on the next poll.
+            ClaudeBusySince = null;
+            // Before the store has opened, keep the load problem that already describes the state.
+            if (_collector is not null)
+                _current = new(_current.Model, "作業状態の取得・保存に失敗。未確認通知は保持しています。");
+            Report("work-status-poll-unexpected", error);
+        }
         finally { _gate.Release(); }
         return _current;
     }

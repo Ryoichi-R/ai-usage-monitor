@@ -101,6 +101,8 @@ public sealed class WorkStatusStore(string root)
         if (value is null || value.Version != WorkStatusModel.CurrentVersion || value.Sessions is null ||
             value.Notices is null || value.ProcessedIds is null || value.AcknowledgedIds is null || value.Imports is null ||
             value.PendingQuestions is null || value.AnsweredQuestionIds is null ||
+            value.DeferredCodexStops is null || value.DeferredCodexStops.Count > WorkStatusModel.MaxDeferredStops ||
+            value.DeferredCodexStops.Any(e => !WorkStatusModel.Valid(e) || !WorkStatusModel.IsCodexStop(e)) ||
             value.EarlyConfirmations is null || value.EarlyConfirmations.Count > WorkStatusModel.MaxEarlyConfirmations ||
             value.EarlyConfirmations.Any(q => q is null || q.SessionId is not { Length: > 0 and <= 160 } ||
                 q.Id is not { Length: 24 } || !q.Id.All(char.IsAsciiHexDigit) || q.At == default || q.At.Offset != TimeSpan.Zero) ||

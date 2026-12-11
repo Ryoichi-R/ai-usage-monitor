@@ -47,6 +47,7 @@ internal sealed class ClaudeUsageRuntime
     public event Action<ClaudeRuntimeSnapshot>? SnapshotChanged;
 
     public bool HasReceivedObservation => _state.HasAnyObservation;
+    public long Generation { get { lock (_sync) return _generation; } }
 
     public bool IsConfigured
     {
@@ -87,10 +88,15 @@ internal sealed class ClaudeUsageRuntime
                 if (source is IClaudeScheduledUsageSource scheduled)
                 {
                     long sourceGeneration = _generation;
-                    _progressHandler = progress => { if (IsCurrent(sourceGeneration)) Publish(new(sourceGeneration, progress)); };
+                    _progressHandler = progress =>
+                    {
+                        if (configuration.AcquisitionMode != ClaudeUsageAcquisitionMode.StatusLineOnly && IsCurrent(sourceGeneration))
+                            Publish(new(sourceGeneration, progress));
+                    };
                     scheduled.ProgressChanged += _progressHandler;
                 }
                 _configuration = configuration;
+                SetDisplayMode(configuration.AcquisitionMode, now);
                 _lastCommittedInvocationId = Guid.Empty;
                 _lastAcquisitionCode = null;
                 _lastDisplayStatus = null;
@@ -106,6 +112,7 @@ internal sealed class ClaudeUsageRuntime
         {
             DetachCoordinator();
             _configuration = null;
+            _statusLineOnlySince = null;
             _lastCommittedInvocationId = Guid.Empty;
             _generation++;
         }
@@ -194,26 +201,40 @@ internal sealed class ClaudeUsageRuntime
         }
     }
 
-    public async Task<UsageSnapshot> RefreshAsync(
+    private void SetDisplayMode(ClaudeUsageAcquisitionMode mode, DateTimeOffset now)
+    {
+        if (mode == ClaudeUsageAcquisitionMode.StatusLineOnly) _statusLineOnlySince ??= now;
+        else _statusLineOnlySince = null;
+        _mode = mode;
+    }
+
+    public Task<UsageSnapshot> TestConnectionAsync(DateTimeOffset now, CancellationToken cancellationToken) =>
+        RefreshCoreAsync(ClaudeUsageAcquisitionMode.OfficialCliOnly, true, now, connectionTest: true, cancellationToken);
+
+    public Task<UsageSnapshot> RefreshAsync(
         ClaudeUsageAcquisitionMode mode,
         bool manual,
         DateTimeOffset now,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken) =>
+        RefreshCoreAsync(mode, manual, now, connectionTest: false, cancellationToken);
+
+    private async Task<UsageSnapshot> RefreshCoreAsync(
+        ClaudeUsageAcquisitionMode mode, bool manual, DateTimeOffset now,
+        bool connectionTest, CancellationToken cancellationToken)
     {
         ClaudeUsageSourceCoordinator coordinator;
         long generation;
         Task<ClaudeActiveRefreshOutcome> activeTask;
+        bool requestedCli = manual && mode == ClaudeUsageAcquisitionMode.OfficialCliOnly;
         lock (_sync)
         {
+            if (connectionTest && _coordinator is null) throw new OperationCanceledException();
             coordinator = _coordinator ??
                 throw new InvalidOperationException("Claude usage coordinator is unavailable.");
             generation = _generation;
-            if (mode == ClaudeUsageAcquisitionMode.StatusLineOnly &&
-                _mode != ClaudeUsageAcquisitionMode.StatusLineOnly)
-                _statusLineOnlySince = now;
-            else if (mode != ClaudeUsageAcquisitionMode.StatusLineOnly)
-                _statusLineOnlySince = null;
-            _mode = mode;
+            // Setup requests a CLI result even when the widget is displaying statusLine.
+            // Keep the configured selection throughout the request, including concurrent receipts.
+            SetDisplayMode(requestedCli ? _configuration!.AcquisitionMode : mode, now);
             if (mode == ClaudeUsageAcquisitionMode.StatusLineOnly)
             {
                 ClaudeRuntimeSnapshot passive = SnapshotLocked(now);
@@ -223,8 +244,7 @@ internal sealed class ClaudeUsageRuntime
             activeTask = coordinator.RefreshAsync(mode, manual, now, cancellationToken);
         }
 
-        ClaudeActiveRefreshOutcome outcome;
-        outcome = await activeTask.ConfigureAwait(false);
+        ClaudeActiveRefreshOutcome outcome = await activeTask.ConfigureAwait(false);
 
         ClaudeRuntimeSnapshot? current = null;
         lock (_sync)
@@ -249,6 +269,18 @@ internal sealed class ClaudeUsageRuntime
             }
         }
         if (current is { } committed) Publish(committed);
+        // A retained display value must never turn a failed, skipped or superseded test into success.
+        if (connectionTest && !current.HasValue) throw new OperationCanceledException();
+        if (requestedCli && current.HasValue)
+        {
+            if (outcome.Observation is { Source: ClaudeUsageSourceKind.CliScreen } cliResult)
+                return cliResult.Snapshot;
+            return UsageSnapshot.Loading(UsageProvider.Claude, now) with
+            {
+                Availability = UsageAvailability.Error,
+                Reason = outcome.SkipReason ?? "ACTIVE_SOURCE_NOT_CLI_SCREEN",
+            };
+        }
         return current?.Snapshot ?? Current(DateTimeOffset.UtcNow).Snapshot;
     }
 

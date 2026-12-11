@@ -316,6 +316,111 @@ public sealed class CodexAccountsCoordinatorTests
     }
 
     [Fact]
+    public async Task DelayedBatchCannotOverwriteANewerSignOutNotification()
+    {
+        string root = CreateRoot();
+        try
+        {
+            string a = Directory.CreateDirectory(Path.Combine(root, "signed-out-after-success-account-a")).FullName;
+            string b = Directory.CreateDirectory(Path.Combine(root, "dispose-race-account-b")).FullName;
+            string hold = Path.Combine(b, ".dispose-race-release");
+            File.WriteAllText(hold, "wait");
+            await using var coordinator = new CodexAccountsCoordinator(null, root,
+                notificationCooldown: TimeSpan.FromMilliseconds(100), notificationDebounce: TimeSpan.FromMilliseconds(50));
+            var signedOut = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var seen = new ConcurrentQueue<UsageAvailability>();
+            coordinator.SnapshotChanged += value =>
+            {
+                if (value.AccountId != "a") return;
+                seen.Enqueue(value.Snapshot.Availability);
+                if (value.Snapshot.Availability == UsageAvailability.SignedOut) signedOut.TrySetResult();
+            };
+            await coordinator.ConfigureAsync(Settings(a, b), null);
+            Task batch = coordinator.RefreshAsync();
+            try
+            {
+                await signedOut.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.False(batch.IsCompleted);
+            }
+            finally { File.Delete(hold); }
+            await batch.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(UsageAvailability.SignedOut, Assert.Single(seen));
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [Fact]
+    public async Task PromotedDuplicateKeepsItsFirstSuccessThroughTheNextRpcFailure()
+    {
+        string root = CreateRoot();
+        try
+        {
+            string a = Directory.CreateDirectory(Path.Combine(root, "duplicate-identity-a")).FullName;
+            string b = Directory.CreateDirectory(Path.Combine(root, "duplicate-identity-stale-after-success")).FullName;
+            AppSettings settings = Settings(a, b);
+            await using var coordinator = new CodexAccountsCoordinator(null, root, notificationCooldown: TimeSpan.FromHours(1));
+            var seen = new ConcurrentDictionary<string, CodexAccountSnapshot>();
+            coordinator.SnapshotChanged += value => seen[value.AccountId] = value;
+            await coordinator.ConfigureAsync(settings, null);
+            await coordinator.RefreshAsync();
+            Assert.Equal("DUPLICATE_ACCOUNT", seen["b"].Snapshot.Reason);
+            await coordinator.ConfigureAsync(settings with { CodexAccounts = [settings.CodexAccounts[1]] }, null);
+            await coordinator.RefreshAsync();
+            var success = seen["b"].Snapshot.LastSuccessfulAt;
+            Assert.NotNull(success);
+            await coordinator.RefreshAsync();
+            var failure = seen["b"].Snapshot;
+            Assert.Equal("RPC_FAILURE", failure.Reason);
+            Assert.True(failure.IsStale);
+            Assert.Equal(success, failure.LastSuccessfulAt);
+            Assert.Empty(failure.Windows);
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [Fact]
+    public async Task DisabledAccountCannotReturnWhenAnOlderDuplicateProbeFinishes()
+    {
+        string root = CreateRoot();
+        try
+        {
+            string a = Directory.CreateDirectory(Path.Combine(root, "duplicate-identity-a")).FullName;
+            string b = Directory.CreateDirectory(Path.Combine(root, "duplicate-identity-dispose-race")).FullName;
+            AppSettings settings = Settings(a, b);
+            await using var coordinator = new CodexAccountsCoordinator(null, root,
+                notificationCooldown: TimeSpan.FromMinutes(1));
+            var seen = new ConcurrentDictionary<string, CodexAccountSnapshot>();
+            coordinator.SnapshotChanged += snapshot => seen[snapshot.AccountId] = snapshot;
+            await coordinator.ConfigureAsync(settings, null);
+            await coordinator.RefreshAsync();
+            Assert.Equal("DUPLICATE_ACCOUNT", seen["b"].Snapshot.Reason);
+
+            await coordinator.ConfigureAsync(settings with { CodexAccounts = [settings.CodexAccounts[1]] }, null);
+            string ready = Path.Combine(b, ".dispose-race-ready");
+            string hold = Path.Combine(b, ".dispose-race-release");
+            File.Move(ready, hold);
+            Task pending = coordinator.RefreshAsync();
+            try
+            {
+                for (int i = 0; i < 300 && !File.Exists(ready); i++) await Task.Delay(10);
+                Assert.True(File.Exists(ready));
+                await coordinator.ConfigureAsync(settings with
+                {
+                    CodexAccounts = [settings.CodexAccounts[1] with { Enabled = false }],
+                }, null).WaitAsync(TimeSpan.FromSeconds(2));
+                seen.Clear();
+            }
+            finally { File.Delete(hold); }
+
+            await pending.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Empty(seen);
+            await coordinator.RefreshAsync();
+            Assert.Empty(seen);
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [Fact]
     public async Task DuplicateDetectedByOwnNotificationAllowsSubsequentRefresh()
     {
         string root = CreateRoot();
