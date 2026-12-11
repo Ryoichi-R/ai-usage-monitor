@@ -142,11 +142,17 @@ public sealed class WidgetHost : IAsyncDisposable
         _layer.HealthChanged += OnLayerHealthChanged;
         _background = new BackgroundLayerCoordinator(_window, _services.CreateLayerController(), _services.Diagnostic);
         _window.RepositionRequested += Reposition;
-        _window.UserMoveStarted += () => _restoringInitialPlacement = false;
+        PixelPoint moveOrigin = default;
+        _window.UserMoveStarted += () => moveOrigin = _window.Position;
         _window.UserMoveCompleted += () =>
         {
             if (_disposed != 0) return;
-            _positionSaveTask = Task.WhenAll(_positionSaveTask, SaveUserPositionAsync());
+            // A press or cancelled drag must not convert a preset into a custom placement.
+            if (_window.Position != moveOrigin)
+            {
+                _restoringInitialPlacement = false;
+                _positionSaveTask = Task.WhenAll(_positionSaveTask, SaveUserPositionAsync());
+            }
             EvaluateFullScreen(periodic: false);
         };
         _window.Opened += (_, _) =>

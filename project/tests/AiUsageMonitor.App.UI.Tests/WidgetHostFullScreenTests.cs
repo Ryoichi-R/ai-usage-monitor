@@ -115,6 +115,24 @@ public sealed class WidgetHostFullScreenTests
     }
 
     [AvaloniaFact]
+    public async Task UnmovedPressKeepsPresetEvenAfterShutdown()
+    {
+        await using var fixture = await Fixture.StartAsync(new AppSettings
+        {
+            ClickThrough = false,
+            HideOnFullscreen = true,
+            UiScalePercent = 50,
+            DisplayMode = WidgetDisplayMode.Compact,
+        });
+        var window = fixture.Host.Window!;
+        Assert.True(window.TryBeginUserMove());
+        window.CompleteUserMove();
+        await fixture.Host.DisposeAsync();
+        using var store = new FileSystemSettingsStore(fixture.SettingsPath);
+        Assert.Equal(Core.Settings.PlacementMode.Preset, (await store.LoadAsync()).PlacementMode);
+    }
+
+    [AvaloniaFact]
     public async Task MoveCompletionRechecksNewBoundsImmediatelyAndOnlyOnce()
     {
         await using var fixture = await Fixture.StartAsync(new AppSettings { HideOnFullscreen = true, ClickThrough = false });
@@ -468,6 +486,7 @@ public sealed class WidgetHostFullScreenTests
             Diagnostics = diagnostics;
         }
 
+        public string SettingsPath => new TestPaths(_root).SettingsFilePath;
         public WidgetHost Host { get; }
         public FakeDetector Detector { get; }
         public ManualPollClock Clock { get; }
