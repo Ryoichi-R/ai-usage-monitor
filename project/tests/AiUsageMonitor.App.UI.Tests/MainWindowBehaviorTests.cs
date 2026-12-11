@@ -17,6 +17,8 @@ namespace AiUsageMonitor.App.UI.Tests;
 public sealed class MainWindowBehaviorTests
 {
     [AvaloniaTheory]
+    [InlineData(50)]
+    [InlineData(60)]
     [InlineData(75)]
     [InlineData(100)]
     [InlineData(125.5)]

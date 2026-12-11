@@ -141,6 +141,7 @@ public partial class SettingsWindow : Window
         }
         UpdateAppearanceControlState();
         HorizontalMarginBox.Text = settings.HorizontalMarginDip.ToString(CultureInfo.CurrentCulture); VerticalMarginBox.Text = settings.VerticalMarginDip.ToString(CultureInfo.CurrentCulture);
+        ScaleLabel.Text = UiScaleLimits.FieldLabel;
         ScaleBox.Text = settings.UiScalePercent.ToString(CultureInfo.CurrentCulture); ExecutableBox.Text = settings.CodexExecutablePath ?? string.Empty;
         RefreshBox.Text = settings.RefreshIntervalSeconds.ToString(CultureInfo.CurrentCulture); StartupTimeoutBox.Text = settings.StartupTimeoutSeconds.ToString(CultureInfo.CurrentCulture);
         PresetPlacementBox.IsChecked = settings.PlacementMode == PlacementMode.Preset;
@@ -219,7 +220,8 @@ public partial class SettingsWindow : Window
     private bool TryReadControls(AppSettings basis, out AppSettings controls)
     {
         controls = basis;
-        if (!TryReadDouble(ScaleBox, "表示倍率は75～200の数値で入力してください。", 75, 200, GeneralTabIndex, out double scale) ||
+        if (!TryReadDouble(ScaleBox, UiScaleLimits.ValidationMessage, UiScaleLimits.MinimumPercent,
+                UiScaleLimits.MaximumPercent, GeneralTabIndex, out double scale) ||
             !TryReadDouble(HorizontalMarginBox, "水平余白は0～200の数値で入力してください。", 0, 200, PlacementTabIndex, out double horizontalMargin) ||
             !TryReadDouble(VerticalMarginBox, "垂直余白は0～200の数値で入力してください。", 0, 200, PlacementTabIndex, out double verticalMargin) ||
             !TryReadDouble(BackgroundOpacityBox, "背景の不透明度は0～100%の数値で入力してください。", 0, 100, AppearanceTabIndex, out double backgroundOpacityPercent) ||

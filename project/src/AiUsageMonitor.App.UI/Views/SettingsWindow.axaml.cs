@@ -61,7 +61,8 @@ public partial class SettingsWindow : Window
         Func<string?>? claudeSourceProvider = null,
         Func<ClaudeRuntimeHealth>? claudeHealthProvider = null,
         IReadOnlyList<MonitorChoice>? connectedMonitors = null,
-        string? claudeSetupExample = null)
+        string? claudeSetupExample = null,
+        bool fullScreenAutoHideAvailable = false)
     {
         ArgumentNullException.ThrowIfNull(settings);
         ArgumentNullException.ThrowIfNull(captureCurrentPosition);
@@ -90,6 +91,11 @@ public partial class SettingsWindow : Window
         SelectAnchor(settings.Anchor);
         ClickThroughBox.IsChecked = settings.ClickThrough;
         TopmostBox.IsChecked = settings.AlwaysOnTop;
+        // 対応環境でのみ表示する。非対応環境では値を変えずに保存する。「常に手前」がオフでも操作できる。
+        HideOnFullscreenBox.IsChecked = settings.HideOnFullscreen;
+        HideOnFullscreenBox.IsVisible = fullScreenAutoHideAvailable;
+        HideOnFullscreenHint.IsVisible = fullScreenAutoHideAvailable;
+        ScaleLabel.Text = UiScaleLimits.FieldLabel;
         StartupBox.IsChecked = settings.StartWithWindows;
         DisplayModeChoice[] displayModes =
         [
@@ -372,7 +378,8 @@ public partial class SettingsWindow : Window
     private bool TryReadControls(AppSettings basis, out AppSettings controls)
     {
         controls = basis;
-        if (!TryReadDouble(ScaleBox, "表示倍率は75～200の数値で入力してください。", 75, 200, GeneralTabIndex, out double scale) ||
+        if (!TryReadDouble(ScaleBox, UiScaleLimits.ValidationMessage, UiScaleLimits.MinimumPercent,
+                UiScaleLimits.MaximumPercent, GeneralTabIndex, out double scale) ||
             !TryReadDouble(HorizontalMarginBox, "水平余白は0～200の数値で入力してください。", 0, 200, PlacementTabIndex, out double horizontalMargin) ||
             !TryReadDouble(VerticalMarginBox, "垂直余白は0～200の数値で入力してください。", 0, 200, PlacementTabIndex, out double verticalMargin) ||
             !TryReadDouble(BackgroundOpacityBox, "背景の不透明度は0～100%の数値で入力してください。", 0, 100, AppearanceTabIndex, out double backgroundOpacityPercent) ||
@@ -407,6 +414,9 @@ public partial class SettingsWindow : Window
     {
         ClickThrough = ClickThroughBox.IsChecked == true,
         AlwaysOnTop = TopmostBox.IsChecked == true,
+        HideOnFullscreen = HideOnFullscreenBox.IsVisible
+            ? HideOnFullscreenBox.IsChecked == true
+            : basis.HideOnFullscreen,
         StartWithWindows = StartupBox.IsChecked == true,
         DisplayMode = DisplayModeBox.SelectedItem is DisplayModeChoice displayMode
             ? displayMode.Value

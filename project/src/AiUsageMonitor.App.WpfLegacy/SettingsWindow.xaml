@@ -74,7 +74,7 @@
                 <ColumnDefinition Width="210" />
                 <ColumnDefinition Width="*" />
               </Grid.ColumnDefinitions>
-              <TextBlock Text="表示倍率（75～200%）" VerticalAlignment="Center" />
+              <TextBlock x:Name="ScaleLabel" Text="表示倍率" VerticalAlignment="Center" />
               <TextBox x:Name="ScaleBox"
                        Grid.Column="1"
                        AutomationProperties.Name="表示倍率" />

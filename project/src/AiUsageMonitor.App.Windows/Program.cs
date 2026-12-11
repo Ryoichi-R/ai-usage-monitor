@@ -84,6 +84,7 @@ internal static class WindowsComposition
             Startup = testRoot is null ? new WindowsStartupService() : new AiUsageMonitor.Platform.NoStartupService(),
             ShellOpener = new WindowsShellOpener(),
             CreateLayerController = () => new WindowsWidgetLayerController(),
+            FullScreenDetector = testRoot is null ? new WindowsFullScreenDetector() : null,
             ClaudeWorkspace = new AiUsageMonitor.Claude.Windows.Process.ClaudeWorkspaceProvisioner(paths),
             ClaudeBridgePath = Path.Combine(directory, "claude-statusline-bridge.ps1"),
             ClaudeSetupExample = ClaudeSetupExample.Create(directory),

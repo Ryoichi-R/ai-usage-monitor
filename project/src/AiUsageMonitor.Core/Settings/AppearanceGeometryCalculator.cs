@@ -24,7 +24,7 @@ public static class AppearanceGeometryCalculator
         AppSettings settings)
     {
         ArgumentNullException.ThrowIfNull(settings);
-        double scale = double.IsFinite(uiScalePercent) ? Math.Clamp(uiScalePercent, 75, 200) / 100d : 1;
+        double scale = UiScaleLimits.Normalize(uiScalePercent) / 100d;
         double informationWidth = Math.Max(0, baseWidgetWidthDip) * scale;
         double informationHeight = Math.Max(0, informationHeightDip);
         double ratio = settings.BackgroundFillMode == BackgroundFillMode.EdgeFade && settings.BackgroundEnabled
@@ -49,7 +49,7 @@ public static class AppearanceGeometryCalculator
         double verticalMarginDip,
         double uiScalePercent)
     {
-        double scale = double.IsFinite(uiScalePercent) ? Math.Clamp(uiScalePercent, 75, 200) / 100d : 1;
+        double scale = UiScaleLimits.Normalize(uiScalePercent) / 100d;
         return Math.Max(0, (workAreaHeightDip - 2d * Math.Max(0, verticalMarginDip)) / scale);
     }
 }

@@ -54,6 +54,12 @@ public sealed class WidgetHostServices
 
     public IManagedProcessLauncher? CodexProcessLauncher { get; init; }
 
+    /// <summary>全画面自動非表示の判定器。nullなら非対応環境として設定項目を表示しない（現行Windows版のみ）。</summary>
+    public IFullScreenDetector? FullScreenDetector { get; init; }
+
+    /// <summary>全画面判定の周期に使う時計（テストで差し替える）。</summary>
+    internal TimeProvider FullScreenTime { get; init; } = TimeProvider.System;
+
     /// <summary>ディスプレイの固有ID（接続順で変わらない識別子）。解決できなければnull。</summary>
     public Func<Screen, string?>? ResolveScreenStableId { get; init; }
 

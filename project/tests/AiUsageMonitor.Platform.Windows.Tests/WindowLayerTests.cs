@@ -69,6 +69,20 @@ public sealed class WindowLayerTests
     }
 
     [Fact]
+    public void ForcedRepairNeverRequestsShowForHiddenWidget()
+    {
+        foreach (var strategy in new[] { LayerStrategy.Normal, LayerStrategy.TopMost, LayerStrategy.BottomMost })
+        {
+            var api = new FakeWindowLayerApi { AfterStyle = new(true, strategy == LayerStrategy.TopMost, 0) };
+            var engine = new WindowLayerRepairEngine(api);
+            var result = engine.Repair(10, strategy, LayerRepairTrigger.Timer, true, forceApply: true);
+            Assert.Equal(LayerRepairOutcome.Healthy, result.Outcome);
+            Assert.Equal(1, api.SetCalls);
+            Assert.Equal(0u, api.LastFlags & 0x0040u); // SWP_SHOWWINDOW
+        }
+    }
+
+    [Fact]
     public void RepairEngineSkipsInvalidHandleAndRecognizesHealthyTopMost()
     {
         var api = new FakeWindowLayerApi { Style = new(true, true, 0) };

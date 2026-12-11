@@ -19,7 +19,7 @@ namespace AiUsageMonitor.App.UI.Tests;
 // 文字幅はWPF版のSegoe UIではなく同梱のInterで測る。
 public sealed class MainWindowLayoutTests
 {
-    private static readonly double[] ScaleSequence = [75d, 100d, 125d, 150d, 175d, 200d];
+    private static readonly double[] ScaleSequence = [50d, 62.5d, 75d, 100d, 125d, 150d, 175d, 200d, 50d];
 
     [AvaloniaFact]
     public void ClaudeFreshnessContractStringsFitLogical138Dip()
@@ -198,6 +198,9 @@ public sealed class MainWindowLayoutTests
     }
 
     [AvaloniaTheory]
+    [InlineData(50)]
+    [InlineData(60)]
+    [InlineData(74.9)]
     [InlineData(75)]
     [InlineData(100)]
     [InlineData(125)]
@@ -261,6 +264,8 @@ public sealed class MainWindowLayoutTests
     }
 
     [AvaloniaTheory]
+    [InlineData(50)]
+    [InlineData(60)]
     [InlineData(75)]
     [InlineData(100)]
     [InlineData(150)]

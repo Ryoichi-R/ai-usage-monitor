@@ -249,8 +249,9 @@ public sealed class SettingsWindowTests
     }
 
     [AvaloniaTheory]
-    [InlineData("ScaleBox", "74", SettingsWindow.GeneralTabIndex, "表示倍率")]
+    [InlineData("ScaleBox", "49", SettingsWindow.GeneralTabIndex, "表示倍率")]
     [InlineData("ScaleBox", "201", SettingsWindow.GeneralTabIndex, "表示倍率")]
+    [InlineData("ScaleBox", "abc", SettingsWindow.GeneralTabIndex, "表示倍率")]
     [InlineData("HorizontalMarginBox", "-1", SettingsWindow.PlacementTabIndex, "水平余白")]
     [InlineData("VerticalMarginBox", "NaN", SettingsWindow.PlacementTabIndex, "垂直余白")]
     [InlineData("BackgroundOpacityBox", "101", SettingsWindow.AppearanceTabIndex, "背景の不透明度")]
@@ -273,6 +274,111 @@ public sealed class SettingsWindowTests
         {
             window.Close();
         }
+    }
+
+    [AvaloniaTheory]
+    [InlineData("50", 50)]
+    [InlineData("50.5", 50.5)]
+    [InlineData("60", 60)]
+    [InlineData("62.5", 62.5)]
+    [InlineData("74", 74)]
+    [InlineData("74.9", 74.9)]
+    [InlineData("75", 75)]
+    [InlineData("200", 200)]
+    public void AcceptsScalesFromFiftyPercent(string text, double expected)
+    {
+        CultureInfo original = CultureInfo.CurrentCulture;
+        CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
+        SettingsWindow window = CreateWindow();
+        try
+        {
+            window.ScaleBox.Text = text;
+            window.Save();
+            Assert.True(window.Saved);
+            Assert.Equal(expected, window.Result.UiScalePercent);
+        }
+        finally
+        {
+            CultureInfo.CurrentCulture = original;
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public void ScaleLabelAndValidationComeFromCoreLimits()
+    {
+        SettingsWindow window = CreateWindow();
+        try
+        {
+            Assert.Equal(UiScaleLimits.FieldLabel, window.ScaleLabel.Text);
+            window.ScaleBox.Text = "49.9";
+            window.Save();
+            Assert.Equal(UiScaleLimits.ValidationMessage, window.ValidationMessage.Text);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTheory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void FullScreenAutoHideIsIndependentFromTopmostWhenSupported(bool topmost, bool hide)
+    {
+        var settings = new AppSettings { AlwaysOnTop = !topmost, HideOnFullscreen = !hide }.Normalized();
+        var window = new SettingsWindow(settings, () => settings, fullScreenAutoHideAvailable: true);
+        try
+        {
+            Assert.True(window.HideOnFullscreenBox.IsVisible);
+            Assert.True(window.HideOnFullscreenBox.IsEnabled);
+            // 「常に手前に表示する」の直下に置く。
+            var panel = Assert.IsType<StackPanel>(window.HideOnFullscreenBox.Parent);
+            Assert.Equal(panel.Children.IndexOf(window.TopmostBox) + 1, panel.Children.IndexOf(window.HideOnFullscreenBox));
+            window.TopmostBox.IsChecked = topmost;
+            window.HideOnFullscreenBox.IsChecked = hide;
+            Assert.True(window.HideOnFullscreenBox.IsEnabled);
+            window.Save();
+            Assert.Equal(topmost, window.Result.AlwaysOnTop);
+            Assert.Equal(hide, window.Result.HideOnFullscreen);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void UnsupportedEnvironmentHidesTheOptionButKeepsItsValue(bool stored)
+    {
+        var settings = new AppSettings { HideOnFullscreen = stored }.Normalized();
+        var window = new SettingsWindow(settings, () => settings);
+        try
+        {
+            Assert.False(window.HideOnFullscreenBox.IsVisible);
+            window.HideOnFullscreenBox.IsChecked = !stored;
+            window.Save();
+            Assert.Equal(stored, window.Result.HideOnFullscreen);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public void CancelDiscardsFullScreenChanges()
+    {
+        var settings = new AppSettings { HideOnFullscreen = false }.Normalized();
+        var window = new SettingsWindow(settings, () => settings, fullScreenAutoHideAvailable: true);
+        window.HideOnFullscreenBox.IsChecked = true;
+        window.Close();
+        Assert.False(window.Saved);
+        Assert.False(window.Result.HideOnFullscreen);
     }
 
     [AvaloniaFact]

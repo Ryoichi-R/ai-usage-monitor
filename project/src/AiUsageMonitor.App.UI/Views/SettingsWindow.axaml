@@ -66,6 +66,10 @@
             <TextBlock Classes="page-title" Text="全体設定"/>
             <CheckBox x:Name="ClickThroughBox" Content="クリックを透過する"/>
             <CheckBox x:Name="TopmostBox" Content="常に手前に表示する"/>
+            <CheckBox x:Name="HideOnFullscreenBox" Content="フルスクリーンアプリで自動的に隠す"
+                      IsVisible="False"/>
+            <TextBlock x:Name="HideOnFullscreenHint" Classes="hint" Margin="28,0,4,4" IsVisible="False"
+                       Text="ウィジェットと同じ画面の前面アプリが全画面の間だけ隠します。「常に手前」がオフでも使えます。"/>
             <CheckBox x:Name="StartupBox" Content="Windowsログオン時に自動起動する"/>
             <CheckBox x:Name="CodexWorkStatusBox" Content="Codex Desktopの作業状態を表示する"/>
             <CheckBox x:Name="ClaudeWorkStatusBox" Content="Claude Codeの作業状態を表示する"/>
@@ -77,7 +81,7 @@
                         AutomationProperties.Name="表示モード"/>
             </Grid>
             <Grid Classes="field" Margin="4,14,4,3" ColumnDefinitions="210,*">
-              <TextBlock Text="表示倍率（75～200%）" VerticalAlignment="Center"/>
+              <TextBlock x:Name="ScaleLabel" Text="表示倍率" VerticalAlignment="Center"/>
               <TextBox x:Name="ScaleBox" Grid.Column="1" AutomationProperties.Name="表示倍率"/>
             </Grid>
           </StackPanel>

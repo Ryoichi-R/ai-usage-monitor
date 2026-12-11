@@ -8,6 +8,8 @@ namespace AiUsageMonitor.App.Tests;
 public sealed class MainWindowCompactDisplayTests
 {
     [Theory]
+    [InlineData(50)]
+    [InlineData(60)]
     [InlineData(75)]
     [InlineData(100)]
     [InlineData(125.5)]

@@ -11,6 +11,10 @@ namespace AiUsageMonitor.App.UI.Tests;
 public sealed class MixedPresentationTests
 {
     [AvaloniaTheory]
+    [InlineData(WidgetDisplayMode.Standard, 50)]
+    [InlineData(WidgetDisplayMode.Compact, 50)]
+    [InlineData(WidgetDisplayMode.Standard, 60)]
+    [InlineData(WidgetDisplayMode.Compact, 60)]
     [InlineData(WidgetDisplayMode.Standard, 75)]
     [InlineData(WidgetDisplayMode.Compact, 75)]
     [InlineData(WidgetDisplayMode.Standard, 200)]

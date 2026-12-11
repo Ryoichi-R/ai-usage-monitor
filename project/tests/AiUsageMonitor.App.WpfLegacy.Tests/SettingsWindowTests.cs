@@ -307,8 +307,9 @@ public sealed class SettingsWindowTests
     }
 
     [Theory]
-    [InlineData("ScaleBox", "74", 0, "表示倍率")]
+    [InlineData("ScaleBox", "49", 0, "表示倍率")]
     [InlineData("ScaleBox", "201", 0, "表示倍率")]
+    [InlineData("ScaleBox", "abc", 0, "表示倍率")]
     [InlineData("HorizontalMarginBox", "-1", 1, "水平余白")]
     [InlineData("VerticalMarginBox", "NaN", 1, "垂直余白")]
     [InlineData("RefreshBox", "59", 3, "更新間隔")]
@@ -332,6 +333,35 @@ public sealed class SettingsWindowTests
             };
 
             Assert.NotEqual(true, window.ShowDialog());
+        });
+    }
+
+    [Theory]
+    [InlineData("50", 50)]
+    [InlineData("62.5", 62.5)]
+    [InlineData("74.9", 74.9)]
+    public void SettingsWindow_AcceptsScalesFromCoreMinimumAndKeepsHideOnFullscreen(string text, double expected)
+    {
+        RunInSta(() =>
+        {
+            CultureInfo original = Thread.CurrentThread.CurrentCulture;
+            try
+            {
+                Thread.CurrentThread.CurrentCulture = CultureInfo.InvariantCulture;
+                // 旧WPF版は全画面連動を提供しないが、新版で保存した値を消さない。
+                var settings = new AppSettings { HideOnFullscreen = true }.Normalized();
+                var window = new SettingsWindow(settings, () => settings);
+                Assert.Equal(UiScaleLimits.FieldLabel, window.ScaleLabel.Text);
+                window.ScaleBox.Text = text;
+                window.Loaded += (_, _) => window.SaveButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Assert.True(window.ShowDialog());
+                Assert.Equal(expected, window.Result.UiScalePercent);
+                Assert.True(window.Result.HideOnFullscreen);
+            }
+            finally
+            {
+                Thread.CurrentThread.CurrentCulture = original;
+            }
         });
     }
 

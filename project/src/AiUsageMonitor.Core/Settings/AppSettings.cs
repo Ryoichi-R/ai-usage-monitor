@@ -28,8 +28,13 @@ public sealed record AppSettings
     public bool ClaudeSetupCompleted { get; init; }
     public bool ClickThrough { get; init; } = true;
     public bool AlwaysOnTop { get; init; } = true;
+    /// <summary>
+    /// ウィジェットと同じ画面の前面アプリが全画面のとき、本体と背景を一時的に隠す（現行Windows版のみ）。
+    /// 「常に手前」とは独立した設定。旧設定で欠落していればfalse。非対応環境でも値は保持する。
+    /// </summary>
+    public bool HideOnFullscreen { get; init; }
     public bool StartWithWindows { get; init; }
-    public double UiScalePercent { get; init; } = 100;
+    public double UiScalePercent { get; init; } = UiScaleLimits.DefaultPercent;
     public WidgetDisplayMode DisplayMode { get; init; } = WidgetDisplayMode.Standard;
     public double Opacity { get; init; } = 1;
     public string? FontFamilyName { get; init; }
@@ -68,7 +73,7 @@ public sealed record AppSettings
             SchemaVersion = CurrentSchemaVersion,
             RefreshIntervalSeconds = Math.Clamp(RefreshIntervalSeconds, 60, 900),
             StartupTimeoutSeconds = Math.Clamp(StartupTimeoutSeconds, 5, 120),
-            UiScalePercent = double.IsFinite(UiScalePercent) ? Math.Clamp(UiScalePercent, 75, 200) : 100,
+            UiScalePercent = UiScaleLimits.Normalize(UiScalePercent),
             Opacity = double.IsFinite(Opacity) ? Math.Clamp(Opacity, .2, 1) : 1,
             FontFamilyName = AppearanceSettingsValidator.NormalizeFontFamilyName(FontFamilyName),
             ForegroundColor = AppearanceSettingsValidator.NormalizeOptionalColor(ForegroundColor),

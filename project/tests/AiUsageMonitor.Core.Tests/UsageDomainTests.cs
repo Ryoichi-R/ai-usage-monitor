@@ -431,6 +431,12 @@ public sealed class UsageDomainTests
     }
 
     [Theory]
+    [InlineData(50)]
+    [InlineData(50.5)]
+    [InlineData(60)]
+    [InlineData(62.5)]
+    [InlineData(74)]
+    [InlineData(74.9)]
     [InlineData(75)]
     [InlineData(100)]
     [InlineData(125.5)]

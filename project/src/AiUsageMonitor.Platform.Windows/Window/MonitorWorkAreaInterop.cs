@@ -12,7 +12,8 @@ internal readonly record struct NativeMonitorInfo(
     nint Handle,
     string DeviceName,
     MonitorPixelRect WorkingArea,
-    bool IsPrimary = false);
+    bool IsPrimary = false,
+    MonitorPixelRect Bounds = default);
 
 internal readonly record struct MonitorWorkAreaSnapshot(
     nint Handle,
@@ -189,7 +190,12 @@ internal sealed unsafe class NativeMonitorApi : IMonitorNativeApi
                 nativeInfo.Work.Top,
                 nativeInfo.Work.Right,
                 nativeInfo.Work.Bottom),
-            (nativeInfo.Flags & NativeMethods.MonitorInfoPrimary) != 0);
+            (nativeInfo.Flags & NativeMethods.MonitorInfoPrimary) != 0,
+            new MonitorPixelRect(
+                nativeInfo.Monitor.Left,
+                nativeInfo.Monitor.Top,
+                nativeInfo.Monitor.Right,
+                nativeInfo.Monitor.Bottom));
         return true;
     }
 

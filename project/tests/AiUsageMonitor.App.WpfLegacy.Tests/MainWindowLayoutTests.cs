@@ -12,7 +12,7 @@ namespace AiUsageMonitor.App.Tests;
 public sealed class MainWindowLayoutTests
 {
     private static readonly double[] ScaleSequence =
-        [75d, 100d, 125d, 150d, 175d, 200d];
+        [50d, 62.5d, 75d, 100d, 125d, 150d, 175d, 200d, 50d];
     private static readonly double[] FreshnessScaleSequence = [100d, 200d];
 
     [Fact]
@@ -385,6 +385,9 @@ public sealed class MainWindowLayoutTests
     }
 
     [Theory]
+    [InlineData(50)]
+    [InlineData(60)]
+    [InlineData(74.9)]
     [InlineData(75)]
     [InlineData(100)]
     [InlineData(125)]
